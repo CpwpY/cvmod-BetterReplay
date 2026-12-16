@@ -1,0 +1,8 @@
+{
+    "mod_name": "BetterReplay",
+    "display_name": "回放增强",
+    "version": "0.1.0",
+    "author": "CPY",
+    "description": "回放增强：自动开启录制；回放可锁定、收藏、导出；可设置保存上限并自动删除最老的未锁定回放；回放支持 0.1x~5.0x 倍速和记分牌式技术统计。需要游戏 0.70 及以上。",
+    "aux_script": "BetterReplay.gd"
+}

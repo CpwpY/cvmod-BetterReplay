@@ -20,6 +20,7 @@ const DEFAULT_MAX_REPLAYS := 20
 const MAX_LIMIT := 999
 const COPY_CHUNK := 131072
 const FRAME_EPS := 0.0005
+const FAV_FILTER_EMPTY := "★ 还没有收藏的回放"
 const RECORDER_STATE_KEYS := [
 	"dir_path", "enabled", "is_recording", "recorded_count",
 	"_local_mode", "_snapshot_pending", "_packets", "_meta",
@@ -40,10 +41,14 @@ var _signals_connected := false
 var _list_panel: Control
 var _btn_lock: Button
 var _btn_fav: Button
+var _btn_import: Button
+var _btn_fav_filter: Button
 var _btn_export: Button
 var _btn_settings: Button
 var _list_poll_next_ms := 0
 var _selected_path := ""
+var _favorites_only := false
+var _import_dialog: FileDialog
 
 var _replay_bar: Control
 var _speed_option: OptionButton
@@ -84,10 +89,12 @@ func reset() -> void:
 	_disconnect_player_signals()
 	_restore_replay_player()
 	_close_settings()
+	_close_import_dialog()
 	_remove_list_controls()
 	_remove_bar_controls()
 	_destroy_stats_ui()
 	_restore_recorder()
+	_favorites_only = false
 
 
 func uninstall(_mod_root: String) -> void:
@@ -138,14 +145,23 @@ func _load_config() -> void:
 	_max_replays = clampi(int(parsed.get("max_replays", DEFAULT_MAX_REPLAYS)), 1, MAX_LIMIT)
 	_speed = _normalize_speed(float(parsed.get("speed", 1.0)))
 	var items = parsed.get("items", {})
+	var dirty := false
 	if items is Dictionary:
 		for key in items:
 			var item = items[key]
 			if item is Dictionary:
+				var was_favorite := bool(item.get("favorite", false))
+				var was_locked := bool(item.get("locked", false))
+				if was_favorite and not was_locked:
+					# 旧版本收藏不自动锁定；加载时迁移为已锁定。
+					was_locked = true
+					dirty = true
 				_items[str(key)] = {
-					"locked": bool(item.get("locked", false)),
-					"favorite": bool(item.get("favorite", false)),
+					"locked": was_locked,
+					"favorite": was_favorite,
 				}
+	if dirty:
+		_save_config()
 
 
 func _save_config() -> void:
@@ -394,20 +410,36 @@ func _ensure_list_ui() -> void:
 	_btn_lock.name = "BR_LockButton"
 	_btn_fav = _make_button("收藏", 96, _on_favorite_pressed)
 	_btn_fav.name = "BR_FavoriteButton"
+	_btn_import = _make_button("导入录像", 96, _on_import_pressed)
+	_btn_import.name = "BR_ImportButton"
 	_btn_export = _make_button("导出", 96, _on_export_pressed)
 	_btn_export.name = "BR_ExportButton"
 	_btn_settings = _make_button("设置", 64, _on_settings_pressed)
 	_btn_settings.name = "BR_SettingsButton"
 	bar.add_child(_btn_lock)
 	bar.add_child(_btn_fav)
+	bar.add_child(_btn_import)
 	bar.add_child(_btn_export)
 	bar.add_child(_btn_settings)
+	# 收藏筛选放在底部栏：移动端也能一眼看到，且不挤占标题栏。
+	var bottom = panel.find_child("BottomBar", true, false)
+	if bottom != null and bottom is Container:
+		_btn_fav_filter = _make_button("★ 只看收藏", 112, _on_favorites_filter_pressed)
+		_btn_fav_filter.name = "BR_FavoriteFilterButton"
+		_btn_fav_filter.custom_minimum_size = Vector2(112, 38)
+		_btn_fav_filter.tooltip_text = "只显示已收藏的回放"
+		(bottom as Container).add_child(_btn_fav_filter)
+		var back_btn = bottom.find_child("BackButton", true, false)
+		if back_btn != null:
+			(bottom as Container).move_child(_btn_fav_filter, back_btn.get_index() + 1)
+	if not panel.visibility_changed.is_connected(_on_list_visibility_changed):
+		panel.visibility_changed.connect(_on_list_visibility_changed)
 	_list_poll_next_ms = 0
 
 
 func _remove_list_controls() -> void:
 	_restore_list_texts()
-	for btn in [_btn_lock, _btn_fav, _btn_export, _btn_settings]:
+	for btn in [_btn_lock, _btn_fav, _btn_import, _btn_fav_filter, _btn_export, _btn_settings]:
 		if is_instance_valid(btn):
 			var parent = btn.get_parent()
 			if parent != null:
@@ -415,6 +447,8 @@ func _remove_list_controls() -> void:
 			btn.queue_free()
 	_btn_lock = null
 	_btn_fav = null
+	_btn_import = null
+	_btn_fav_filter = null
 	_btn_export = null
 	_btn_settings = null
 	_list_panel = null
@@ -450,19 +484,30 @@ func _update_list_ui() -> void:
 	var item := _get_item(path)
 	var locked := bool(item.get("locked", false))
 	var fav := bool(item.get("favorite", false))
+	var forced_lock := fav and locked
 
-	_btn_lock.disabled = not has_selection
+	_btn_lock.disabled = not has_selection or forced_lock
 	_btn_fav.disabled = not has_selection
-	_btn_lock.text = "解锁" if locked else "锁定"
+	_btn_lock.text = "已锁定" if forced_lock else ("解锁" if locked else "锁定")
+	_btn_lock.tooltip_text = "收藏的回放会自动锁定；取消收藏后可手动解锁" if forced_lock else ""
 	_btn_fav.text = "取消收藏" if fav else "收藏"
 	_btn_export.text = "导出所选" if has_selection else "导出全部"
 	_btn_lock.add_theme_color_override("font_color",
 		Color(1.0, 0.82, 0.3) if locked else Color(1, 1, 1))
 	_btn_fav.add_theme_color_override("font_color",
 		Color(1.0, 0.82, 0.3) if fav else Color(1, 1, 1))
+	if is_instance_valid(_btn_import):
+		_btn_import.disabled = false
+		_btn_import.tooltip_text = "从外部选择 .bin 回放导入到游戏回放目录"
+	if is_instance_valid(_btn_fav_filter):
+		_btn_fav_filter.text = "显示全部" if _favorites_only else "★ 只看收藏"
+		_btn_fav_filter.tooltip_text = "当前只显示收藏，点击恢复全部回放" if _favorites_only else "只显示已收藏的回放"
+		_btn_fav_filter.add_theme_color_override("font_color",
+			Color(1.0, 0.82, 0.3) if _favorites_only else Color(1, 1, 1))
 
 	if not _list_panel.visible:
 		return
+	_apply_favorites_filter()
 	var box = _list_panel.get("replay_box")
 	if box == null:
 		box = _list_panel.find_child("ReplayBox", true, false)
@@ -488,11 +533,91 @@ func _update_list_ui() -> void:
 			child.text = new_text
 
 
+func _on_list_visibility_changed() -> void:
+	if is_instance_valid(_list_panel) and _list_panel.visible:
+		_apply_favorites_filter()
+
+
+func _clear_list_selection() -> void:
+	if not is_instance_valid(_list_panel):
+		return
+	_list_panel.set("_selected", {})
+	var box = _list_panel.get("replay_box")
+	if box == null:
+		box = _list_panel.find_child("ReplayBox", true, false)
+	if box != null:
+		for child in box.get_children():
+			if child is Button:
+				for style_name: String in ["normal", "hover", "pressed"]:
+					child.remove_theme_stylebox_override(style_name)
+	if _list_panel.has_method("_update_buttons"):
+		_list_panel.call("_update_buttons")
+	_selected_path = ""
+
+
+func _apply_favorites_filter() -> void:
+	if not is_instance_valid(_list_panel):
+		return
+	var box = _list_panel.get("replay_box")
+	if box == null:
+		box = _list_panel.find_child("ReplayBox", true, false)
+	if box == null:
+		return
+	var visible_count := 0
+	var total_count := 0
+	for child in box.get_children():
+		if not (child is Button):
+			continue
+		total_count += 1
+		var entry = child.get_meta("entry", {})
+		var path := ""
+		if entry is Dictionary:
+			path = str(entry.get("path", ""))
+		var fav := bool(_get_item(path).get("favorite", false)) if not path.is_empty() else false
+		var hide := _favorites_only and not fav
+		child.visible = not hide
+		if not hide:
+			visible_count += 1
+	var empty = _list_panel.get("empty_label")
+	if empty == null:
+		empty = _list_panel.find_child("EmptyLabel", true, false)
+	var scroll = _list_panel.get("scroll")
+	if scroll == null:
+		scroll = _list_panel.find_child("ScrollContainer", true, false)
+	if _favorites_only:
+		if empty is Label:
+			(empty as Label).text = FAV_FILTER_EMPTY
+			(empty as Label).visible = visible_count == 0
+		if scroll is Control:
+			(scroll as Control).visible = visible_count > 0
+	else:
+		if empty is Label and (empty as Label).text == FAV_FILTER_EMPTY:
+			(empty as Label).text = tr("MsgNoReplay")
+		if empty is Label:
+			(empty as Label).visible = total_count == 0
+		if scroll is Control:
+			(scroll as Control).visible = total_count > 0
+
+
+func _on_favorites_filter_pressed() -> void:
+	_favorites_only = not _favorites_only
+	_clear_list_selection()
+	_apply_favorites_filter()
+	_list_poll_next_ms = 0
+
+
 func _on_lock_pressed() -> void:
 	var path := _current_selected_path()
 	if path.is_empty():
 		return
 	var item := _get_item(path)
+	if bool(item.get("favorite", false)):
+		# 收藏即锁定；旧配置里的“收藏但未锁定”也在这里补上。
+		if not bool(item.get("locked", false)):
+			_set_item(path, "locked", true)
+		_show_message("收藏的回放会自动锁定；取消收藏后可手动解锁", Color(0.23, 0.35, 0.44))
+		_list_poll_next_ms = 0
+		return
 	_set_item(path, "locked", not bool(item.get("locked", false)))
 	_list_poll_next_ms = 0
 
@@ -502,8 +627,148 @@ func _on_favorite_pressed() -> void:
 	if path.is_empty():
 		return
 	var item := _get_item(path)
-	_set_item(path, "favorite", not bool(item.get("favorite", false)))
+	var new_favorite := not bool(item.get("favorite", false))
+	item["favorite"] = new_favorite
+	if new_favorite:
+		# 收藏回放时自动锁定，确保不会被保存上限清理掉。
+		item["locked"] = true
+	_items[path.get_file()] = item
+	_save_config()
+	if _favorites_only and not new_favorite:
+		_clear_list_selection()
+	if is_instance_valid(_list_panel) and _list_panel.visible:
+		_apply_favorites_filter()
+	_show_message(
+		"已收藏并锁定" if new_favorite else "已取消收藏（仍保持锁定，可手动解锁）",
+		Color(0.23, 0.35, 0.44) if new_favorite else Color(0.35, 0.3, 0.2))
 	_list_poll_next_ms = 0
+
+
+# ============================ 回放导入 ============================
+
+func _on_import_pressed() -> void:
+	if is_instance_valid(_import_dialog):
+		_import_dialog.popup_centered_ratio(0.85)
+		return
+	var dlg := FileDialog.new()
+	dlg.name = "BR_ImportDialog"
+	dlg.title = "导入录像（选择 .bin 回放文件）"
+	dlg.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	dlg.access = FileDialog.ACCESS_FILESYSTEM
+	dlg.filters = PackedStringArray(["*.bin ; 回放文件"])
+	# 兼容不同 Godot 版本：支持原生文件选择器的平台优先用原生（手机可用系统文件管理器）。
+	dlg.set("use_native_dialog", true)
+	dlg.file_selected.connect(_on_import_file_selected)
+	dlg.canceled.connect(_on_import_dialog_canceled)
+	get_tree().root.add_child(dlg)
+	_import_dialog = dlg
+	var start_dir := _destination_dir()
+	if start_dir.is_empty() or not DirAccess.dir_exists_absolute(start_dir):
+		start_dir = OS.get_system_dir(OS.SYSTEM_DIR_DOWNLOADS, false)
+	if start_dir.is_empty() or not DirAccess.dir_exists_absolute(start_dir):
+		start_dir = OS.get_system_dir(OS.SYSTEM_DIR_DOCUMENTS, false)
+	if not start_dir.is_empty() and DirAccess.dir_exists_absolute(start_dir):
+		dlg.current_dir = start_dir
+	dlg.popup_centered_ratio(0.85)
+
+
+func _on_import_file_selected(path: String) -> void:
+	if is_instance_valid(_import_dialog):
+		_import_dialog.hide()
+	_import_replay_file(path)
+
+
+func _on_import_dialog_canceled() -> void:
+	if is_instance_valid(_import_dialog):
+		_import_dialog.hide()
+
+
+func _close_import_dialog() -> void:
+	if is_instance_valid(_import_dialog):
+		var parent = _import_dialog.get_parent()
+		if parent != null:
+			parent.remove_child(_import_dialog)
+		_import_dialog.queue_free()
+	_import_dialog = null
+
+
+func _import_replay_file(src_path: String) -> bool:
+	src_path = str(src_path).strip_edges()
+	if src_path.is_empty():
+		_show_message("没有选择回放文件", Color(0.55, 0.2, 0.2))
+		return false
+	if not _is_valid_replay_file(src_path):
+		_show_message("不是有效的回放文件（.bin）", Color(0.55, 0.2, 0.2))
+		return false
+	var dir_path := _replay_dir()
+	DirAccess.make_dir_recursive_absolute(dir_path)
+	if src_path.get_base_dir() == dir_path:
+		_favorites_only = false
+		_refresh_list_after_import()
+		_show_message("该回放已经在游戏回放目录里", Color(0.35, 0.3, 0.2))
+		return false
+	var dest_name := _make_import_dest_name()
+	var dest_path := dir_path.path_join(dest_name)
+	if not _copy_file(src_path, dest_path):
+		_show_message("导入失败：无法写入回放目录", Color(0.55, 0.2, 0.2))
+		return false
+	# 处理标题：游戏侧标题文件是 <回放路径>.title，例如 replay_xxx.bin.title；
+	# 也兼容外部整理成 <回放文件名>.title 的命名。
+	var title_src := src_path + ".title"
+	if not FileAccess.file_exists(title_src):
+		var alt_title := src_path.get_basename() + ".title"
+		if FileAccess.file_exists(alt_title):
+			title_src = alt_title
+	var title_copied := false
+	var title_text := ""
+	if FileAccess.file_exists(title_src):
+		if _copy_file(title_src, dest_path + ".title"):
+			title_copied = true
+			var title_file := FileAccess.open(dest_path + ".title", FileAccess.READ)
+			if title_file != null:
+				title_text = title_file.get_as_text().strip_edges()
+				title_file.close()
+	_favorites_only = false
+	_refresh_list_after_import()
+	var shown := title_text if not title_text.is_empty() else dest_name
+	var suffix := "（已带入标题）" if title_copied else ""
+	_show_message("已导入回放：%s%s" % [shown, suffix], Color(0.2, 0.42, 0.3))
+	print(TAG, " 已导入回放：", dest_path, " title=", title_text)
+	return true
+
+
+func _make_import_dest_name() -> String:
+	var stamp := Time.get_datetime_string_from_system()
+	stamp = stamp.replace(":", "").replace("-", "").replace("T", "_")
+	var dir_path := _replay_dir()
+	var base := "replay_import_" + stamp
+	var candidate := base + ".bin"
+	var index := 1
+	while FileAccess.file_exists(dir_path.path_join(candidate)):
+		index += 1
+		candidate = "%s_%d.bin" % [base, index]
+	return candidate
+
+
+func _is_valid_replay_file(path: String) -> bool:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return false
+	var ok := false
+	if file.get_length() >= 8:
+		# FileAccess.store_var 的格式：4 字节长度 + Godot Variant 类型（Dictionary=27）。
+		var meta_len := file.get_32()
+		var variant_type := file.get_32()
+		ok = variant_type == 27 and meta_len > 0 and meta_len <= 100000000
+	file.close()
+	return ok
+
+
+func _refresh_list_after_import() -> void:
+	_list_poll_next_ms = 0
+	if is_instance_valid(_list_panel) and _list_panel.has_method("_refresh"):
+		_list_panel.call("_refresh")
+	_apply_favorites_filter()
 
 
 # ============================ 回放导出 ============================

@@ -1,0 +1,1121 @@
+extends Node
+## BetterReplay — 回放增强（0.70+）
+## 通过 ModLoader 的 aux_script 接口加载。
+## 功能：
+##   1. 自动开启录制
+##   2. 回放列表：锁定 / 收藏 / 导出 / 设置
+##   3. 可设置回放保存上限，超过上限自动删除最老的未锁定回放
+##   4. 回放播放倍速 0.1x ~ 5.0x
+##   5. 回放中显示技术统计（记分牌 + 每名球员的扣球/拦网/发球/进攻）
+
+const TAG := "[BetterReplay]"
+const CONFIG_PATH := "user://BetterReplay.json"
+const RECORDER_PATCH_NAME := "RecorderPatch.gd"
+const REPLAY_DIR := "user://replays"
+const EXPORT_SUBDIR := "CyberVolleyReplays"
+const EXPORT_DIR_ENV := "CV_REPLAY_EXPORT_DIR"
+const SPEEDS := [0.1, 0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 5.0]
+const SPEED_LABELS := ["0.1x", "0.3x", "0.5x", "0.8x", "1.0x", "1.5x", "2.0x", "3.0x", "5.0x"]
+const DEFAULT_MAX_REPLAYS := 20
+const MAX_LIMIT := 999
+const COPY_CHUNK := 131072
+const FRAME_EPS := 0.0005
+const RECORDER_STATE_KEYS := [
+	"dir_path", "enabled", "is_recording", "recorded_count",
+	"_local_mode", "_snapshot_pending", "_packets", "_meta",
+]
+
+var _booted := false
+var _mod_root := ""
+var _max_replays := DEFAULT_MAX_REPLAYS
+var _speed := 1.0
+var _items: Dictionary = {}
+var _stats_visible := true
+
+var _recorder_swapped := false
+var _auto_record_next_ms := 0
+var _playback_accum := 0.0
+var _signals_connected := false
+
+var _list_panel: Control
+var _btn_lock: Button
+var _btn_fav: Button
+var _btn_export: Button
+var _btn_settings: Button
+var _list_poll_next_ms := 0
+var _selected_path := ""
+
+var _replay_bar: Control
+var _speed_option: OptionButton
+var _stats_btn: Button
+
+var _settings_layer: CanvasLayer
+var _settings_spin: SpinBox
+
+var _stats_layer: CanvasLayer
+var _stats_root: Control
+var _stats_panel: PanelContainer
+var _stats_score_label: Label
+var _stats_grid: GridContainer
+var _stats_signature := ""
+var _stats_rows: Array = []
+var _stats_path := ""
+var _attack_events: Array = []
+var _stats_poll_next_ms := 0
+
+
+# ============================ 生命周期 ============================
+
+func apply(mod_root: String) -> void:
+	_booted = true
+	_mod_root = mod_root
+	_load_config()
+	set_process(true)
+	set_physics_process(true)
+	_connect_player_signals()
+	_ensure_recorder_patch()
+	_ensure_auto_record()
+
+
+func reset() -> void:
+	_booted = false
+	set_process(false)
+	set_physics_process(false)
+	_disconnect_player_signals()
+	_restore_replay_player()
+	_close_settings()
+	_remove_list_controls()
+	_remove_bar_controls()
+	_destroy_stats_ui()
+	_restore_recorder()
+
+
+func uninstall(_mod_root: String) -> void:
+	if FileAccess.file_exists(CONFIG_PATH):
+		DirAccess.remove_absolute(CONFIG_PATH)
+
+
+func _process(_delta: float) -> void:
+	if not _booted:
+		return
+	_ensure_recorder_patch()
+	_ensure_auto_record_periodic()
+	_ensure_list_ui()
+	_ensure_replay_bar_ui()
+	_ensure_stats_ui()
+	_update_stats_visibility()
+
+	var now := Time.get_ticks_msec()
+	if now >= _list_poll_next_ms:
+		_list_poll_next_ms = now + 120
+		_update_list_ui()
+	if now >= _stats_poll_next_ms:
+		_stats_poll_next_ms = now + 150
+		_refresh_stats_ui()
+
+
+func _physics_process(_delta: float) -> void:
+	if not _booted:
+		return
+	_drive_replay_player()
+
+
+# ============================ 配置读写 ============================
+
+func _load_config() -> void:
+	_max_replays = DEFAULT_MAX_REPLAYS
+	_speed = 1.0
+	_items = {}
+	if not FileAccess.file_exists(CONFIG_PATH):
+		return
+	var file := FileAccess.open(CONFIG_PATH, FileAccess.READ)
+	if file == null:
+		return
+	var parsed = JSON.parse_string(file.get_as_text())
+	file.close()
+	if not (parsed is Dictionary):
+		return
+	_max_replays = clampi(int(parsed.get("max_replays", DEFAULT_MAX_REPLAYS)), 1, MAX_LIMIT)
+	_speed = _normalize_speed(float(parsed.get("speed", 1.0)))
+	var items = parsed.get("items", {})
+	if items is Dictionary:
+		for key in items:
+			var item = items[key]
+			if item is Dictionary:
+				_items[str(key)] = {
+					"locked": bool(item.get("locked", false)),
+					"favorite": bool(item.get("favorite", false)),
+				}
+
+
+func _save_config() -> void:
+	var data := {
+		"max_replays": _max_replays,
+		"speed": _speed,
+		"items": _items,
+	}
+	var file := FileAccess.open(CONFIG_PATH, FileAccess.WRITE)
+	if file == null:
+		return
+	file.store_string(JSON.stringify(data, "\t"))
+	file.close()
+
+
+func _normalize_speed(value: float) -> float:
+	for s in SPEEDS:
+		if absf(float(s) - value) < 0.0001:
+			return float(s)
+	return 1.0
+
+
+func _speed_index() -> int:
+	for i in range(SPEEDS.size()):
+		if absf(float(SPEEDS[i]) - _speed) < 0.0001:
+			return i
+	return 4
+
+
+func _get_item(path: String) -> Dictionary:
+	var key := path.get_file()
+	var item = _items.get(key, {})
+	if item is Dictionary:
+		return {
+			"locked": bool(item.get("locked", false)),
+			"favorite": bool(item.get("favorite", false)),
+		}
+	return {"locked": false, "favorite": false}
+
+
+func _set_item(path: String, field: String, value: bool) -> void:
+	var key := path.get_file()
+	if key.is_empty():
+		return
+	var item := _get_item(path)
+	item[field] = value
+	_items[key] = item
+	_save_config()
+
+
+func _replay_dir() -> String:
+	var rec = get_node_or_null("/root/ReplayRecorder")
+	if rec != null:
+		var dir := str(rec.get("dir_path"))
+		if not dir.is_empty():
+			return dir
+	return REPLAY_DIR
+
+
+# ============================ 录制器接管 / 自动录制 ============================
+
+func _snapshot_recorder(rec) -> Dictionary:
+	var state := {}
+	for key in RECORDER_STATE_KEYS:
+		state[key] = rec.get(key)
+	return state
+
+
+func _restore_recorder_state(rec, state: Dictionary) -> void:
+	for key in state:
+		rec.set(key, state[key])
+
+
+func _ensure_recorder_patch() -> void:
+	if _recorder_swapped:
+		return
+	var rec = get_node_or_null("/root/ReplayRecorder")
+	if rec == null:
+		return
+	var patch_script = load(_mod_root.path_join(RECORDER_PATCH_NAME))
+	if patch_script == null:
+		push_warning(TAG + " 找不到 RecorderPatch.gd")
+		return
+	var state := _snapshot_recorder(rec)
+	rec.set_script(patch_script)
+	_restore_recorder_state(rec, state)
+	if rec.has_method("_ensure_connected"):
+		rec.call("_ensure_connected")
+	_recorder_swapped = true
+	print(TAG, " 已接管回放清理逻辑")
+
+
+func _restore_recorder() -> void:
+	if not _recorder_swapped:
+		return
+	var rec = get_node_or_null("/root/ReplayRecorder")
+	if rec == null:
+		return
+	var original = load("res://Game/ReplayRecorder.gd")
+	if original == null:
+		return
+	var state := _snapshot_recorder(rec)
+	rec.set_script(original)
+	_restore_recorder_state(rec, state)
+	if rec.has_method("_ensure_connected"):
+		rec.call("_ensure_connected")
+	_recorder_swapped = false
+
+
+func _ensure_auto_record() -> void:
+	var rec = get_node_or_null("/root/ReplayRecorder")
+	if rec == null:
+		return
+	if not bool(rec.get("enabled")):
+		if rec.has_method("set_enabled"):
+			rec.call("set_enabled", true)
+		else:
+			rec.set("enabled", true)
+
+
+func _ensure_auto_record_periodic() -> void:
+	var now := Time.get_ticks_msec()
+	if now < _auto_record_next_ms:
+		return
+	_auto_record_next_ms = now + 1000
+	_ensure_auto_record()
+
+
+# ============================ ReplayPlayer 信号与倍速驱动 ============================
+
+func _connect_player_signals() -> void:
+	if _signals_connected or not is_instance_valid(ReplayPlayer):
+		return
+	if ReplayPlayer.has_signal("replay_started") and not ReplayPlayer.replay_started.is_connected(_on_replay_started):
+		ReplayPlayer.replay_started.connect(_on_replay_started)
+	if ReplayPlayer.has_signal("replay_finished") and not ReplayPlayer.replay_finished.is_connected(_on_replay_finished):
+		ReplayPlayer.replay_finished.connect(_on_replay_finished)
+	if ReplayPlayer.has_signal("progress_changed") and not ReplayPlayer.progress_changed.is_connected(_on_replay_progress):
+		ReplayPlayer.progress_changed.connect(_on_replay_progress)
+	_signals_connected = true
+
+
+func _disconnect_player_signals() -> void:
+	if not is_instance_valid(ReplayPlayer):
+		_signals_connected = false
+		return
+	if ReplayPlayer.has_signal("replay_started") and ReplayPlayer.replay_started.is_connected(_on_replay_started):
+		ReplayPlayer.replay_started.disconnect(_on_replay_started)
+	if ReplayPlayer.has_signal("replay_finished") and ReplayPlayer.replay_finished.is_connected(_on_replay_finished):
+		ReplayPlayer.replay_finished.disconnect(_on_replay_finished)
+	if ReplayPlayer.has_signal("progress_changed") and ReplayPlayer.progress_changed.is_connected(_on_replay_progress):
+		ReplayPlayer.progress_changed.disconnect(_on_replay_progress)
+	_signals_connected = false
+
+
+func _on_replay_started(_path: String) -> void:
+	_playback_accum = 0.0
+	_stats_path = ""
+	_attack_events.clear()
+	_stats_signature = ""
+	_stats_rows.clear()
+	_refresh_stats_ui()
+
+
+func _on_replay_finished(_path: String) -> void:
+	_playback_accum = 0.0
+	_refresh_stats_ui()
+
+
+func _on_replay_progress(_played: int, _total: int) -> void:
+	pass
+
+
+func _restore_replay_player() -> void:
+	if is_instance_valid(ReplayPlayer):
+		ReplayPlayer.set_physics_process(ReplayPlayer.is_playing)
+	_playback_accum = 0.0
+
+
+## 手动驱动 ReplayPlayer，让播放倍速不完全依赖 Engine.time_scale。
+## 只在倍速不是 1.0 时接管；1.0 时交还给游戏自己跑。
+func _drive_replay_player() -> void:
+	if not is_instance_valid(ReplayPlayer):
+		return
+	if not ReplayPlayer.is_playing:
+		_playback_accum = 0.0
+		return
+	if absf(_speed - 1.0) < 0.0001:
+		_playback_accum = 0.0
+		if not ReplayPlayer.is_physics_processing():
+			ReplayPlayer.set_physics_process(true)
+		return
+	# 倍速不是 1.0：关掉游戏自己的每帧推进，我们按累加器喂帧
+	if ReplayPlayer.is_physics_processing():
+		ReplayPlayer.set_physics_process(false)
+	if bool(Game.get("is_stop")):
+		return
+	if bool(ReplayPlayer.get("_is_dragging")):
+		return
+	_playback_accum += _speed
+	var guard := 0
+	while _playback_accum >= 1.0 - FRAME_EPS and ReplayPlayer.is_playing and guard < 32:
+		_playback_accum -= 1.0
+		ReplayPlayer._physics_process(1.0 / 60.0)
+		guard += 1
+
+
+func _on_speed_selected(index: int) -> void:
+	if index < 0 or index >= SPEEDS.size():
+		return
+	_speed = _normalize_speed(float(SPEEDS[index]))
+	_playback_accum = 0.0
+	_save_config()
+	print(TAG, " 回放倍速 = ", _speed, "x")
+
+
+# ============================ 回放列表界面 ============================
+
+func _make_button(text: String, width: float, callback: Callable) -> Button:
+	var b := Button.new()
+	var sound_script = load("res://Scene/sound_button.gd")
+	if sound_script != null:
+		b.set_script(sound_script)
+	b.text = text
+	b.focus_mode = Control.FOCUS_NONE
+	b.custom_minimum_size = Vector2(width, 34)
+	b.add_theme_font_size_override("font_size", 16)
+	b.pressed.connect(callback)
+	return b
+
+
+func _ensure_list_ui() -> void:
+	if not is_instance_valid(GameCanvs):
+		return
+	if is_instance_valid(_list_panel) and is_instance_valid(_btn_lock) and _btn_lock.is_inside_tree():
+		return
+	var panel = GameCanvs.find_child("ReplayListPanel", true, false)
+	if panel == null:
+		return
+	var bar = panel.find_child("TitleBar", true, false)
+	if bar == null or not (bar is Container):
+		return
+	_remove_list_controls()
+	_list_panel = panel as Control
+	_btn_lock = _make_button("锁定", 78, _on_lock_pressed)
+	_btn_lock.name = "BR_LockButton"
+	_btn_fav = _make_button("收藏", 96, _on_favorite_pressed)
+	_btn_fav.name = "BR_FavoriteButton"
+	_btn_export = _make_button("导出", 96, _on_export_pressed)
+	_btn_export.name = "BR_ExportButton"
+	_btn_settings = _make_button("设置", 64, _on_settings_pressed)
+	_btn_settings.name = "BR_SettingsButton"
+	bar.add_child(_btn_lock)
+	bar.add_child(_btn_fav)
+	bar.add_child(_btn_export)
+	bar.add_child(_btn_settings)
+	_list_poll_next_ms = 0
+
+
+func _remove_list_controls() -> void:
+	_restore_list_texts()
+	for btn in [_btn_lock, _btn_fav, _btn_export, _btn_settings]:
+		if is_instance_valid(btn):
+			var parent = btn.get_parent()
+			if parent != null:
+				parent.remove_child(btn)
+			btn.queue_free()
+	_btn_lock = null
+	_btn_fav = null
+	_btn_export = null
+	_btn_settings = null
+	_list_panel = null
+
+
+func _restore_list_texts() -> void:
+	if not is_instance_valid(_list_panel):
+		return
+	var box = _list_panel.get("replay_box")
+	if box == null:
+		box = _list_panel.find_child("ReplayBox", true, false)
+	if box == null:
+		return
+	for child in box.get_children():
+		if child is Button and child.has_meta("br_base_text"):
+			child.text = str(child.get_meta("br_base_text"))
+
+
+func _current_selected_path() -> String:
+	if is_instance_valid(_list_panel):
+		var selected = _list_panel.get("_selected")
+		if selected is Dictionary:
+			return str(selected.get("path", ""))
+	return ""
+
+
+func _update_list_ui() -> void:
+	if not is_instance_valid(_list_panel) or not is_instance_valid(_btn_lock):
+		return
+	var path := _current_selected_path()
+	_selected_path = path
+	var has_selection := not path.is_empty()
+	var item := _get_item(path)
+	var locked := bool(item.get("locked", false))
+	var fav := bool(item.get("favorite", false))
+
+	_btn_lock.disabled = not has_selection
+	_btn_fav.disabled = not has_selection
+	_btn_lock.text = "解锁" if locked else "锁定"
+	_btn_fav.text = "取消收藏" if fav else "收藏"
+	_btn_export.text = "导出所选" if has_selection else "导出全部"
+	_btn_lock.add_theme_color_override("font_color",
+		Color(1.0, 0.82, 0.3) if locked else Color(1, 1, 1))
+	_btn_fav.add_theme_color_override("font_color",
+		Color(1.0, 0.82, 0.3) if fav else Color(1, 1, 1))
+
+	if not _list_panel.visible:
+		return
+	var box = _list_panel.get("replay_box")
+	if box == null:
+		box = _list_panel.find_child("ReplayBox", true, false)
+	if box == null:
+		return
+	for child in box.get_children():
+		if not (child is Button):
+			continue
+		var entry = child.get_meta("entry", {})
+		if not (entry is Dictionary):
+			continue
+		if not child.has_meta("br_base_text"):
+			child.set_meta("br_base_text", child.text)
+		var entry_path := str(entry.get("path", ""))
+		var entry_item := _get_item(entry_path)
+		var prefix := ""
+		if bool(entry_item.get("locked", false)):
+			prefix += "🔒 "
+		if bool(entry_item.get("favorite", false)):
+			prefix += "★ "
+		var new_text := prefix + str(child.get_meta("br_base_text"))
+		if child.text != new_text:
+			child.text = new_text
+
+
+func _on_lock_pressed() -> void:
+	var path := _current_selected_path()
+	if path.is_empty():
+		return
+	var item := _get_item(path)
+	_set_item(path, "locked", not bool(item.get("locked", false)))
+	_list_poll_next_ms = 0
+
+
+func _on_favorite_pressed() -> void:
+	var path := _current_selected_path()
+	if path.is_empty():
+		return
+	var item := _get_item(path)
+	_set_item(path, "favorite", not bool(item.get("favorite", false)))
+	_list_poll_next_ms = 0
+
+
+# ============================ 回放导出 ============================
+
+func _on_export_pressed() -> void:
+	var path := _current_selected_path()
+	if path.is_empty():
+		_export_all_replays()
+	else:
+		_export_selected(path)
+
+
+func _export_selected(path: String) -> void:
+	var paths: Array = [path]
+	var title_path := path + ".title"
+	if FileAccess.file_exists(title_path):
+		paths.append(title_path)
+	_export_paths(paths)
+
+
+func _export_all_replays() -> void:
+	var dir_path := _replay_dir()
+	var paths: Array = []
+	var dir := DirAccess.open(dir_path)
+	if dir == null:
+		_show_message("没有可导出的回放", Color(0.55, 0.2, 0.2))
+		return
+	for file_name in dir.get_files():
+		if not file_name.begins_with("replay_"):
+			continue
+		if file_name.ends_with(".bin") or file_name.ends_with(".bin.title"):
+			paths.append(dir_path.path_join(file_name))
+	paths.sort()
+	if paths.is_empty():
+		_show_message("没有可导出的回放，请先开启录制并打一局", Color(0.55, 0.2, 0.2))
+		return
+	_export_paths(paths)
+
+
+func _export_paths(paths: Array) -> void:
+	if paths.is_empty():
+		_show_message("没有可导出的回放", Color(0.55, 0.2, 0.2))
+		return
+	var dest_dir := _destination_dir()
+	if dest_dir.is_empty():
+		_show_message("找不到可写入的导出目录", Color(0.55, 0.2, 0.2))
+		return
+	var mk_err := DirAccess.make_dir_recursive_absolute(dest_dir)
+	if mk_err != OK and not DirAccess.dir_exists_absolute(dest_dir):
+		_show_message("无法创建导出目录：" + dest_dir, Color(0.55, 0.2, 0.2))
+		return
+	var count := 0
+	var failed := 0
+	for src in paths:
+		var src_path := str(src)
+		var dst_path := dest_dir.path_join(src_path.get_file())
+		if _copy_file(src_path, dst_path):
+			count += 1
+		else:
+			failed += 1
+	if count == 0:
+		_show_message("文件复制失败，目录：" + dest_dir, Color(0.55, 0.2, 0.2))
+		return
+	var text := "已导出 %d 个回放文件\n%s" % [count, dest_dir]
+	if failed > 0:
+		text += "\n有 %d 个文件复制失败" % failed
+	_show_message(text, Color(0.23, 0.35, 0.44))
+
+
+func _destination_dir() -> String:
+	var override_dir := OS.get_environment(EXPORT_DIR_ENV).strip_edges()
+	if not override_dir.is_empty():
+		return override_dir.path_join(EXPORT_SUBDIR)
+	# Android：shared_storage=false 返回应用外部目录，不需要存储权限
+	var root := OS.get_system_dir(OS.SYSTEM_DIR_DOWNLOADS, false)
+	if root.is_empty():
+		root = OS.get_system_dir(OS.SYSTEM_DIR_DOCUMENTS, false)
+	if root.is_empty():
+		root = ProjectSettings.globalize_path("user://")
+	if root.is_empty():
+		return ""
+	return root.path_join(EXPORT_SUBDIR)
+
+
+func _copy_file(src: String, dst: String) -> bool:
+	var src_file := FileAccess.open(src, FileAccess.READ)
+	if src_file == null:
+		return false
+	var dst_file := FileAccess.open(dst, FileAccess.WRITE)
+	if dst_file == null:
+		src_file.close()
+		return false
+	var total := src_file.get_length()
+	var written := 0
+	while written < total:
+		var want := mini(COPY_CHUNK, total - written)
+		var chunk := src_file.get_buffer(want)
+		if chunk.is_empty():
+			break
+		dst_file.store_buffer(chunk)
+		written += chunk.size()
+	var ok := written == total
+	src_file.close()
+	dst_file.close()
+	if not ok and FileAccess.file_exists(dst):
+		DirAccess.remove_absolute(dst)
+	return ok
+
+
+func _show_message(text: String, color: Color) -> void:
+	ShowMessage.show_message(text, "Normal", color)
+
+
+# ============================ 设置界面 ============================
+
+func _on_settings_pressed() -> void:
+	if is_instance_valid(_settings_layer):
+		return
+	_open_settings_ui()
+
+
+func _open_settings_ui() -> void:
+	var layer := CanvasLayer.new()
+	layer.name = "BR_SettingsLayer"
+	layer.layer = 130
+	get_tree().root.add_child(layer)
+	_settings_layer = layer
+
+	var root := Control.new()
+	root.name = "BR_SettingsRoot"
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0, 0, 0, 0.72)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	root.add_child(dim)
+
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(center)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(500, 0)
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.07, 0.09, 0.13, 0.97)
+	style.border_color = Color(0.35, 0.78, 1.0, 0.5)
+	style.set_border_width_all(2)
+	style.set_corner_radius_all(10)
+	style.content_margin_left = 24
+	style.content_margin_right = 24
+	style.content_margin_top = 18
+	style.content_margin_bottom = 18
+	panel.add_theme_stylebox_override("panel", style)
+	center.add_child(panel)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 12)
+	panel.add_child(vbox)
+
+	var title := Label.new()
+	title.text = "回放设置"
+	title.add_theme_font_size_override("font_size", 24)
+	vbox.add_child(title)
+
+	var auto_label := Label.new()
+	auto_label.text = "自动录制：已开启"
+	auto_label.add_theme_font_size_override("font_size", 16)
+	auto_label.add_theme_color_override("font_color", Color(0.75, 0.9, 1.0))
+	vbox.add_child(auto_label)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	vbox.add_child(row)
+	var lim_label := Label.new()
+	lim_label.text = "保存回放数量上限"
+	lim_label.add_theme_font_size_override("font_size", 18)
+	row.add_child(lim_label)
+	var spin := SpinBox.new()
+	spin.min_value = 1
+	spin.max_value = MAX_LIMIT
+	spin.step = 1
+	spin.value = _max_replays
+	spin.custom_minimum_size = Vector2(150, 40)
+	var line_edit = spin.get_line_edit()
+	if line_edit != null:
+		line_edit.add_theme_font_size_override("font_size", 18)
+	row.add_child(spin)
+	_settings_spin = spin
+
+	var hint := Label.new()
+	hint.text = "超过上限时自动删除最老的未锁定回放；\n锁定的回放不会被自动删除。"
+	hint.add_theme_font_size_override("font_size", 14)
+	hint.add_theme_color_override("font_color", Color(0.72, 0.76, 0.84))
+	vbox.add_child(hint)
+
+	var buttons := HBoxContainer.new()
+	buttons.alignment = BoxContainer.ALIGNMENT_END
+	buttons.add_theme_constant_override("separation", 12)
+	vbox.add_child(buttons)
+	var save_btn := _make_button("保存", 110, _on_settings_save)
+	save_btn.custom_minimum_size = Vector2(110, 40)
+	buttons.add_child(save_btn)
+	var cancel_btn := _make_button("取消", 110, _close_settings)
+	cancel_btn.custom_minimum_size = Vector2(110, 40)
+	buttons.add_child(cancel_btn)
+
+
+func _on_settings_save() -> void:
+	var value := _max_replays
+	if is_instance_valid(_settings_spin):
+		value = clampi(int(_settings_spin.value), 1, MAX_LIMIT)
+	_max_replays = value
+	_save_config()
+	if _recorder_swapped:
+		var rec = get_node_or_null("/root/ReplayRecorder")
+		if rec != null and rec.has_method("_prune_old_files"):
+			rec.call("_prune_old_files")
+	if is_instance_valid(_list_panel) and _list_panel.has_method("_refresh"):
+		_list_panel.call("_refresh")
+	_close_settings()
+	_show_message("回放保存上限已设为 %d" % _max_replays, Color(0.23, 0.35, 0.44))
+
+
+func _close_settings() -> void:
+	if is_instance_valid(_settings_layer):
+		_settings_layer.queue_free()
+	_settings_layer = null
+	_settings_spin = null
+
+
+# ============================ 回放进度条界面 ============================
+
+func _ensure_replay_bar_ui() -> void:
+	if is_instance_valid(_replay_bar) and is_instance_valid(_speed_option) and _speed_option.is_inside_tree():
+		return
+	if not is_instance_valid(GameCanvs):
+		return
+	var bar = GameCanvs.find_child("ReplayBar", true, false)
+	if bar == null:
+		return
+	_remove_bar_controls()
+	_replay_bar = bar as Control
+	var hbox = bar.find_child("HBox", true, false)
+	if hbox == null or not (hbox is HBoxContainer):
+		_replay_bar = null
+		return
+	var box := hbox as HBoxContainer
+	var exit_btn = box.find_child("ExitButton", true, false)
+	var insert_index: int = exit_btn.get_index() if exit_btn != null else box.get_child_count()
+
+	var opt := OptionButton.new()
+	opt.name = "BR_SpeedOption"
+	opt.focus_mode = Control.FOCUS_NONE
+	opt.custom_minimum_size = Vector2(86, 40)
+	opt.add_theme_font_size_override("font_size", 16)
+	opt.tooltip_text = "回放倍速"
+	for label in SPEED_LABELS:
+		opt.add_item(str(label))
+	opt.select(_speed_index())
+	opt.item_selected.connect(_on_speed_selected)
+	box.add_child(opt)
+	box.move_child(opt, insert_index)
+	insert_index += 1
+	_speed_option = opt
+
+	var sb := _make_button("统计", 78, _on_stats_toggle_pressed)
+	sb.name = "BR_StatsButton"
+	sb.custom_minimum_size = Vector2(78, 40)
+	sb.text = "隐藏统计" if _stats_visible else "统计"
+	box.add_child(sb)
+	box.move_child(sb, insert_index)
+	_stats_btn = sb
+
+
+func _remove_bar_controls() -> void:
+	for ctrl in [_speed_option, _stats_btn]:
+		if is_instance_valid(ctrl):
+			var parent = ctrl.get_parent()
+			if parent != null:
+				parent.remove_child(ctrl)
+			ctrl.queue_free()
+	_speed_option = null
+	_stats_btn = null
+	_replay_bar = null
+
+
+func _on_stats_toggle_pressed() -> void:
+	_stats_visible = not _stats_visible
+	if is_instance_valid(_stats_btn):
+		_stats_btn.text = "隐藏统计" if _stats_visible else "统计"
+	_update_stats_visibility()
+
+
+# ============================ 回放技术统计 ============================
+
+func _ensure_stats_ui() -> void:
+	if is_instance_valid(_stats_layer):
+		return
+	var layer := CanvasLayer.new()
+	layer.name = "BR_StatsLayer"
+	layer.layer = 115
+	get_tree().root.add_child(layer)
+	_stats_layer = layer
+
+	var root := Control.new()
+	root.name = "BR_StatsRoot"
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(root)
+	_stats_root = root
+
+	var panel := PanelContainer.new()
+	panel.name = "BR_StatsPanel"
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.position = Vector2(12, 12)
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.04, 0.06, 0.1, 0.84)
+	style.border_color = Color(0.35, 0.78, 1.0, 0.55)
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(8)
+	style.content_margin_left = 12
+	style.content_margin_right = 12
+	style.content_margin_top = 8
+	style.content_margin_bottom = 8
+	panel.add_theme_stylebox_override("panel", style)
+	root.add_child(panel)
+	_stats_panel = panel
+
+	var vbox := VBoxContainer.new()
+	vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vbox.add_theme_constant_override("separation", 4)
+	panel.add_child(vbox)
+
+	var header := HBoxContainer.new()
+	header.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	header.add_theme_constant_override("separation", 8)
+	vbox.add_child(header)
+	var team1 := Label.new()
+	team1.text = "队伍 1"
+	team1.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	team1.add_theme_font_size_override("font_size", 15)
+	team1.add_theme_color_override("font_color", Color(0.55, 0.8, 1.0))
+	team1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header.add_child(team1)
+	_stats_score_label = Label.new()
+	_stats_score_label.text = "0 : 0"
+	_stats_score_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_stats_score_label.add_theme_font_size_override("font_size", 22)
+	_stats_score_label.add_theme_color_override("font_color", Color(1, 1, 1))
+	_stats_score_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	header.add_child(_stats_score_label)
+	var team2 := Label.new()
+	team2.text = "队伍 2"
+	team2.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	team2.add_theme_font_size_override("font_size", 15)
+	team2.add_theme_color_override("font_color", Color(1.0, 0.72, 0.55))
+	team2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	team2.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	header.add_child(team2)
+
+	var sep := HSeparator.new()
+	sep.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vbox.add_child(sep)
+
+	_stats_grid = GridContainer.new()
+	_stats_grid.columns = 7
+	_stats_grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_stats_grid.add_theme_constant_override("h_separation", 8)
+	_stats_grid.add_theme_constant_override("v_separation", 2)
+	vbox.add_child(_stats_grid)
+
+	layer.visible = false
+	_stats_signature = ""
+	_stats_rows.clear()
+	_stats_path = ""
+	_attack_events.clear()
+
+
+func _destroy_stats_ui() -> void:
+	if is_instance_valid(_stats_layer):
+		_stats_layer.queue_free()
+	_stats_layer = null
+	_stats_root = null
+	_stats_panel = null
+	_stats_score_label = null
+	_stats_grid = null
+	_stats_signature = ""
+	_stats_rows.clear()
+	_stats_path = ""
+	_attack_events.clear()
+
+
+func _update_stats_visibility() -> void:
+	if not is_instance_valid(_stats_layer):
+		return
+	var show := false
+	if is_instance_valid(ReplayPlayer):
+		var in_replay := bool(Game.get("in_replay_session")) \
+			or ReplayPlayer.is_playing or ReplayPlayer.ended
+		show = _stats_visible and in_replay \
+			and not str(ReplayPlayer.get("path")).is_empty() \
+			and GameCanvs.state == GameCanvs.State.FIGHT
+	if is_instance_valid(_stats_root):
+		_stats_root.visible = show
+	_stats_layer.visible = show
+
+
+func _collect_stat_players() -> Array:
+	var out: Array = []
+	for team_id in [1, 2]:
+		if not Game.teams.has(team_id):
+			continue
+		var team = Game.teams[team_id]
+		if team == null or not is_instance_valid(team):
+			continue
+		for player in team.players:
+			if player == null or not is_instance_valid(player):
+				continue
+			out.append({"team": team_id, "player": player, "index": int(player.index)})
+	return out
+
+
+func _player_display_name(player) -> String:
+	var text := str(player.name_text).strip_edges()
+	if text.is_empty():
+		text = str(player.player_name).strip_edges()
+	if text.is_empty():
+		text = "?"
+	if text.length() > 10:
+		text = text.substr(0, 9) + "…"
+	return text
+
+
+func _make_stat_label(text: String, font_size: int, color: Color, width: float, align: int) -> Label:
+	var label := Label.new()
+	label.text = text
+	label.custom_minimum_size = Vector2(width, 0)
+	label.add_theme_font_size_override("font_size", font_size)
+	label.add_theme_color_override("font_color", color)
+	label.horizontal_alignment = align
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return label
+
+
+func _add_stat_row(team_text: String, name_text: String, is_team: bool) -> Array:
+	var cells: Array = []
+	var team_color := Color(0.82, 0.88, 0.98)
+	var name_color := Color(0.95, 0.97, 1.0) if not is_team else Color(0.95, 0.88, 0.6)
+	var num_color := Color(1, 1, 1) if not is_team else Color(0.95, 0.88, 0.6)
+	_stats_grid.add_child(_make_stat_label(team_text, 14, team_color, 40, HORIZONTAL_ALIGNMENT_LEFT))
+	_stats_grid.add_child(_make_stat_label(name_text, 14, name_color, 108, HORIZONTAL_ALIGNMENT_LEFT))
+	for i in range(5):
+		var label := _make_stat_label("0", 14, num_color, 42, HORIZONTAL_ALIGNMENT_CENTER)
+		_stats_grid.add_child(label)
+		cells.append(label)
+	return cells
+
+
+func _rebuild_stats_table(entries: Array) -> void:
+	if not is_instance_valid(_stats_grid):
+		return
+	for child in _stats_grid.get_children():
+		_stats_grid.remove_child(child)
+		child.queue_free()
+	_stats_rows.clear()
+
+	var header_colors := Color(0.68, 0.78, 0.92)
+	_stats_grid.add_child(_make_stat_label("队伍", 13, header_colors, 40, HORIZONTAL_ALIGNMENT_LEFT))
+	_stats_grid.add_child(_make_stat_label("球员", 13, header_colors, 108, HORIZONTAL_ALIGNMENT_LEFT))
+	for text in ["扣球", "拦网", "发球", "进攻", "总分"]:
+		_stats_grid.add_child(_make_stat_label(text, 13, header_colors, 42, HORIZONTAL_ALIGNMENT_CENTER))
+
+	var team_order: Array = []
+	for entry in entries:
+		if int(entry["team"]) not in team_order:
+			team_order.append(int(entry["team"]))
+	for team_id in team_order:
+		var team_cells := _add_stat_row("队伍 %d" % int(team_id), "全队", true)
+		_stats_rows.append({"kind": "team", "team": team_id, "cells": team_cells})
+		for entry in entries:
+			if int(entry["team"]) != int(team_id):
+				continue
+			var player = entry["player"]
+			var cells := _add_stat_row("", _player_display_name(player), false)
+			_stats_rows.append({
+				"kind": "player",
+				"team": int(team_id),
+				"index": int(entry["index"]),
+				"player": player,
+				"cells": cells,
+			})
+
+
+func _build_attack_events(path: String) -> void:
+	_stats_path = path
+	_attack_events.clear()
+	var packets = ReplayPlayer.get("_packets")
+	if not (packets is Array):
+		return
+	for i in range(packets.size()):
+		var packet = packets[i]
+		if not (packet is Dictionary):
+			continue
+		var d = packet.get("d", {})
+		if not (d is Dictionary):
+			continue
+		var data = d.get("data", {})
+		if not (data is Dictionary):
+			continue
+		var team_data = data.get("team", {})
+		if not (team_data is Dictionary):
+			continue
+		for team_key in team_data:
+			var members = team_data[team_key]
+			if not (members is Dictionary):
+				continue
+			for player_key in members:
+				var info = members[player_key]
+				if not (info is Dictionary):
+					continue
+				if not info.has("atk"):
+					continue
+				var atk = info["atk"]
+				if not (atk is Dictionary):
+					continue
+				var atk_type := int(atk.get("type", 0))
+				# AtkType: Normal=1, Kill=2；HighPass=3 / HighUnPass=4 是传球取消类，不计进攻
+				if atk_type == 3 or atk_type == 4:
+					continue
+				_attack_events.append({
+					"i": i,
+					"key": "%d:%d" % [int(team_key), int(player_key)],
+				})
+
+
+func _attack_counts(cursor: int) -> Dictionary:
+	var out := {}
+	for event in _attack_events:
+		if int(event["i"]) >= cursor:
+			break
+		var key := str(event["key"])
+		out[key] = int(out.get(key, 0)) + 1
+	return out
+
+
+func _refresh_stats_ui() -> void:
+	if not is_instance_valid(_stats_layer) or not _stats_layer.visible:
+		return
+	if not is_instance_valid(ReplayPlayer):
+		return
+	if str(ReplayPlayer.get("path")).is_empty():
+		return
+
+	if _stats_path != ReplayPlayer.path:
+		_build_attack_events(ReplayPlayer.path)
+
+	var entries := _collect_stat_players()
+	var signature_parts: Array[String] = []
+	for entry in entries:
+		var pl = entry["player"]
+		signature_parts.append("%d:%d:%s" % [
+			int(entry["team"]), int(entry["index"]), _player_display_name(pl)])
+	var signature := "|".join(signature_parts)
+	if signature != _stats_signature or _stats_rows.is_empty():
+		_stats_signature = signature
+		_rebuild_stats_table(entries)
+
+	var score1 := 0
+	var score2 := 0
+	if Game.teams.has(1):
+		score1 = int(Game.teams[1].score)
+	if Game.teams.has(2):
+		score2 = int(Game.teams[2].score)
+	if is_instance_valid(_stats_score_label):
+		_stats_score_label.text = "%d : %d" % [score1, score2]
+
+	var counts := _attack_counts(int(ReplayPlayer.get("played_count")))
+	for row in _stats_rows:
+		var cells: Array = row["cells"]
+		if str(row["kind"]) == "team":
+			var team_id := int(row["team"])
+			var sum_shoot := 0
+			var sum_block := 0
+			var sum_ace := 0
+			var sum_attack := 0
+			for entry in entries:
+				if int(entry["team"]) != team_id:
+					continue
+				var pl = entry["player"]
+				sum_shoot += int(pl.shoot_score)
+				sum_block += int(pl.block_score)
+				sum_ace += int(pl.ace_score)
+				sum_attack += int(counts.get("%d:%d" % [team_id, int(entry["index"])], 0))
+			cells[0].text = str(sum_shoot)
+			cells[1].text = str(sum_block)
+			cells[2].text = str(sum_ace)
+			cells[3].text = str(sum_attack)
+			cells[4].text = str(sum_shoot + sum_block + sum_ace)
+		else:
+			var pl = row["player"]
+			if pl == null or not is_instance_valid(pl):
+				continue
+			var shoot := int(pl.shoot_score)
+			var block := int(pl.block_score)
+			var ace := int(pl.ace_score)
+			var attack_count := int(counts.get("%d:%d" % [int(row["team"]), int(row["index"])], 0))
+			cells[0].text = str(shoot)
+			cells[1].text = str(block)
+			cells[2].text = str(ace)
+			cells[3].text = str(attack_count)
+			cells[4].text = str(shoot + block + ace)

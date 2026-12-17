@@ -11,6 +11,7 @@ extends Node
 const TAG := "[BetterReplay]"
 const CONFIG_PATH := "user://BetterReplay.json"
 const RECORDER_PATCH_NAME := "RecorderPatch.gd"
+const SKILL_MONITOR_NAME := "SkillMonitor.gd"
 const REPLAY_DIR := "user://replays"
 const EXPORT_SUBDIR := "CyberVolleyReplays"
 const EXPORT_DIR_ENV := "CV_REPLAY_EXPORT_DIR"
@@ -34,6 +35,8 @@ var _items: Dictionary = {}
 var _stats_visible := true
 
 var _recorder_swapped := false
+var _skill_monitor: Node = null
+var _replay_saved_connected := false
 var _auto_record_next_ms := 0
 var _playback_accum := 0.0
 var _signals_connected := false
@@ -79,6 +82,7 @@ func apply(mod_root: String) -> void:
 	set_physics_process(true)
 	_connect_player_signals()
 	_ensure_recorder_patch()
+	_ensure_skill_monitor()
 	_ensure_auto_record()
 
 
@@ -93,6 +97,7 @@ func reset() -> void:
 	_remove_list_controls()
 	_remove_bar_controls()
 	_destroy_stats_ui()
+	_free_skill_monitor()
 	_restore_recorder()
 	_favorites_only = false
 
@@ -106,6 +111,7 @@ func _process(_delta: float) -> void:
 	if not _booted:
 		return
 	_ensure_recorder_patch()
+	_ensure_skill_monitor()
 	_ensure_auto_record_periodic()
 	_ensure_list_ui()
 	_ensure_replay_bar_ui()
@@ -271,6 +277,60 @@ func _restore_recorder() -> void:
 	_recorder_swapped = false
 
 
+func _ensure_skill_monitor() -> void:
+	_connect_recorder_signals()
+	if is_instance_valid(_skill_monitor):
+		return
+	var script = load(_mod_root.path_join(SKILL_MONITOR_NAME))
+	if script == null:
+		return
+	_skill_monitor = Node.new()
+	_skill_monitor.name = "BRSkillMonitor"
+	_skill_monitor.set_script(script)
+	add_child(_skill_monitor)
+
+
+func _free_skill_monitor() -> void:
+	if is_instance_valid(_skill_monitor):
+		_skill_monitor.queue_free()
+	_skill_monitor = null
+	if _replay_saved_connected:
+		var rec = get_node_or_null("/root/ReplayRecorder")
+		if rec != null and rec.has_signal("replay_saved") and rec.replay_saved.is_connected(_on_replay_saved):
+			rec.replay_saved.disconnect(_on_replay_saved)
+		_replay_saved_connected = false
+
+
+func _connect_recorder_signals() -> void:
+	if _replay_saved_connected:
+		return
+	var rec = get_node_or_null("/root/ReplayRecorder")
+	if rec == null or not rec.has_signal("replay_saved"):
+		return
+	if not rec.replay_saved.is_connected(_on_replay_saved):
+		rec.replay_saved.connect(_on_replay_saved)
+	_replay_saved_connected = true
+
+
+func _on_replay_saved(path: String) -> void:
+	if is_instance_valid(_skill_monitor) and _skill_monitor.has_method("finalize"):
+		_skill_monitor.call("finalize", path)
+
+
+func _free_replay_player_buffers() -> void:
+	if not is_instance_valid(ReplayPlayer):
+		return
+	if bool(ReplayPlayer.get("is_playing")):
+		return
+	# 原版播放结束后仍保留整份 _packets；大回放再播下一条时会双份占内存导致卡退。
+	ReplayPlayer.set("_packets", [])
+	ReplayPlayer.set("_meta", {})
+	ReplayPlayer.set("_tracks", {})
+	ReplayPlayer.set("_checkpoints", {})
+	_attack_events.clear()
+	_stats_path = ""
+
+
 func _ensure_auto_record() -> void:
 	var rec = get_node_or_null("/root/ReplayRecorder")
 	if rec == null:
@@ -329,6 +389,7 @@ func _on_replay_started(_path: String) -> void:
 func _on_replay_finished(_path: String) -> void:
 	_playback_accum = 0.0
 	_refresh_stats_ui()
+	call_deferred("_free_replay_player_buffers")
 
 
 func _on_replay_progress(_played: int, _total: int) -> void:
@@ -728,6 +789,14 @@ func _import_replay_file(src_path: String) -> bool:
 			if title_file != null:
 				title_text = title_file.get_as_text().strip_edges()
 				title_file.close()
+	# 隐藏技巧数据侧车：有就静默带入；界面不显示、不影响播放。
+	var skills_src := src_path + ".skills.json"
+	if not FileAccess.file_exists(skills_src):
+		var alt_skills := src_path.get_basename() + ".skills.json"
+		if FileAccess.file_exists(alt_skills):
+			skills_src = alt_skills
+	if FileAccess.file_exists(skills_src):
+		_copy_file(skills_src, dest_path + ".skills.json")
 	_favorites_only = false
 	_refresh_list_after_import()
 	var shown := title_text if not title_text.is_empty() else dest_name
@@ -786,6 +855,9 @@ func _export_selected(path: String) -> void:
 	var title_path := path + ".title"
 	if FileAccess.file_exists(title_path):
 		paths.append(title_path)
+	var skills_path := path + ".skills.json"
+	if FileAccess.file_exists(skills_path):
+		paths.append(skills_path)
 	_export_paths(paths)
 
 
@@ -799,7 +871,7 @@ func _export_all_replays() -> void:
 	for file_name in dir.get_files():
 		if not file_name.begins_with("replay_"):
 			continue
-		if file_name.ends_with(".bin") or file_name.ends_with(".bin.title"):
+		if file_name.ends_with(".bin") or file_name.ends_with(".bin.title") or file_name.ends_with(".bin.skills.json"):
 			paths.append(dir_path.path_join(file_name))
 	paths.sort()
 	if paths.is_empty():
@@ -1327,7 +1399,11 @@ func _refresh_stats_ui() -> void:
 		return
 
 	if _stats_path != ReplayPlayer.path:
-		_build_attack_events(ReplayPlayer.path)
+		_stats_path = ReplayPlayer.path
+		_attack_events.clear()
+		# 大回放不做全量指令扫描：播放开始不卡、少一次内存/CPU 峰值；分数/扣球数仍由游戏状态显示。
+		if int(ReplayPlayer.get("packet_count")) <= 60000:
+			_build_attack_events(ReplayPlayer.path)
 
 	var entries := _collect_stat_players()
 	var signature_parts: Array[String] = []

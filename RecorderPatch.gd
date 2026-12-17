@@ -24,8 +24,17 @@ func save(file_name: String = "") -> void:
 		if FileAccess.file_exists(train_path) and has_method("set_replay_title"):
 			var shown: String = Time.get_datetime_string_from_system().replace("T", " ")
 			set_replay_title(train_path, "训练录像｜弹反训练（BetterTraining）｜" + shown)
+		_free_recorder_buffers()
 		return
 	super.save(file_name)
+	_free_recorder_buffers()
+
+
+func _free_recorder_buffers() -> void:
+	# 原版 save() 写完后仍把整份 _packets 留在内存；录完立刻播大回放时会双份占内存。
+	_packets = []
+	_meta = {}
+	recorded_count = 0
 
 
 func _prune_old_files() -> void:
@@ -65,3 +74,6 @@ func _prune_old_files() -> void:
 			var title_path := full_path + ".title"
 			if FileAccess.file_exists(title_path):
 				DirAccess.remove_absolute(title_path)
+			var skills_path := full_path + ".skills.json"
+			if FileAccess.file_exists(skills_path):
+				DirAccess.remove_absolute(skills_path)

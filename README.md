@@ -4,6 +4,14 @@
 
 ---
 
+## 0.2.1 更新（2026-12-18：适配 BetterTraining）
+
+- **训练录像可保存并自动区分**：装了 BetterTraining 时，训练里录下的回放保存为 `replay_train_YYYYMMDD_HHMMSS.bin`（对局仍为 `replay_YYYYMMDD_HHMMSS.bin`），并自动写标题 `训练录像｜弹反训练（BetterTraining）｜YYYY-MM-DD HH:MM:SS`。
+- 列表显示标题、锁定/收藏、导出所选/导出全部、导入、保存上限清理都按 `replay_` 前缀兼容训练录像；导出时 `.bin` 与 `.title` 一起带出，方便把训练录像发给别人反馈人机 bug。
+- 需要 BetterTraining 0.3.5+（0.3.5 去掉了退出训练时的 `begin_replay_session()`，否则回放会被当回放会话丢弃）。
+
+---
+
 ## 功能一览
 
 - **自动开启录制**：装了这个 mod 后，回放录制保持开启；不用每次手动去菜单里开。

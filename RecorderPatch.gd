@@ -4,6 +4,28 @@ extends "res://Game/ReplayRecorder.gd"
 ## 超过上限时从最老的未锁定/未收藏回放开始删，最新一条和锁定/收藏的回放不动。
 
 const BR_CONFIG_PATH := "user://BetterReplay.json"
+const TRAIN_FILE_PREFIX := "replay_train_"
+
+
+func _is_training_session() -> bool:
+	var lm = get_node_or_null("/root/LevelManager")
+	return lm != null and str(lm.get("state")) == "Train"
+
+
+## 训练录像单独命名/标注：replay_train_YYYYMMDD_HHMMSS.bin + 标题“训练录像｜…”，
+## 与对局录像 replay_YYYYMMDD_HHMMSS.bin 区分开；列表/导出/收藏都按 replay_ 前缀兼容。
+func save(file_name: String = "") -> void:
+	if file_name.is_empty() and _is_training_session():
+		var stamp: String = Time.get_datetime_string_from_system()
+		var clean: String = stamp.replace(":", "").replace("-", "").replace("T", "_")
+		var train_name: String = TRAIN_FILE_PREFIX + clean + ".bin"
+		super.save(train_name)
+		var train_path: String = dir_path.path_join(train_name)
+		if FileAccess.file_exists(train_path) and has_method("set_replay_title"):
+			var shown: String = Time.get_datetime_string_from_system().replace("T", " ")
+			set_replay_title(train_path, "训练录像｜弹反训练（BetterTraining）｜" + shown)
+		return
+	super.save(file_name)
 
 
 func _prune_old_files() -> void:

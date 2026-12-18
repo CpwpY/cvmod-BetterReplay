@@ -110,6 +110,7 @@ func uninstall(_mod_root: String) -> void:
 func _process(_delta: float) -> void:
 	if not _booted:
 		return
+	_guard_replay_runtime()
 	_ensure_recorder_patch()
 	_ensure_skill_monitor()
 	_ensure_auto_record_periodic()
@@ -125,6 +126,23 @@ func _process(_delta: float) -> void:
 	if now >= _stats_poll_next_ms:
 		_stats_poll_next_ms = now + 150
 		_refresh_stats_ui()
+
+
+## 0.70.3/0.70.4 房间收尾/回到标题会留下 time_scale=0 / is_stop=true；
+## 回放开始后若它们又被置上，ReplayPlayer 会整段不推进（球停在上空、比分不动）。
+## 这里只修“非正时间尺度/暂停残留”，不碰回放自身的慢动作 timeScale（如 0.4）。
+func _guard_replay_runtime() -> void:
+	if not is_instance_valid(ReplayPlayer) or not ReplayPlayer.is_playing:
+		return
+	if bool(Game.get("is_stop")):
+		Game.is_stop = false
+	if float(Game.get("time_scale")) <= 0.0001:
+		Game.time_scale = 1.0
+	if float(Game.get("command_time_scale")) <= 0.0001:
+		Game.command_time_scale = 1.0
+	if absf(_speed - 1.0) < 0.0001:
+		if not ReplayPlayer.is_physics_processing():
+			ReplayPlayer.set_physics_process(true)
 
 
 func _physics_process(_delta: float) -> void:

@@ -21,6 +21,12 @@ const DEFAULT_MAX_REPLAYS := 20
 const MAX_LIMIT := 999
 const COPY_CHUNK := 131072
 const FRAME_EPS := 0.0005
+## 录制端在“一局结束等待下一局/暂停”期间会停止发包：ReplayPlayer 的帧号是
+## Engine.get_physics_frames()，于是回放里出现几秒到几十秒的空帧段。
+## 回放按帧号逐帧推进，遇到这种空隙就会原地等这么久（同时游戏 timeScale=0，
+## 表现就是球停在空中、比分不动）；这里在回放开始时把超长空隙压短。
+const GAP_TRIM_THRESHOLD := 90
+const GAP_TRIM_MAX := 24
 const FAV_FILTER_EMPTY := "★ 还没有收藏的回放"
 const RECORDER_STATE_KEYS := [
 	"dir_path", "enabled", "is_recording", "recorded_count",
@@ -70,6 +76,7 @@ var _stats_rows: Array = []
 var _stats_path := ""
 var _attack_events: Array = []
 var _stats_poll_next_ms := 0
+var _name_timeline: Dictionary = {}
 
 
 # ============================ 生命周期 ============================
@@ -397,6 +404,8 @@ func _disconnect_player_signals() -> void:
 
 func _on_replay_started(_path: String) -> void:
 	_playback_accum = 0.0
+	_compress_replay_gaps()
+	_build_name_timeline()
 	_stats_path = ""
 	_attack_events.clear()
 	_stats_signature = ""
@@ -404,14 +413,127 @@ func _on_replay_started(_path: String) -> void:
 	_refresh_stats_ui()
 
 
+func _compress_replay_gaps() -> int:
+	if not is_instance_valid(ReplayPlayer):
+		return 0
+	var packets = ReplayPlayer.get("_packets")
+	if not (packets is Array) or packets.size() < 2:
+		return 0
+	var shift := 0
+	var trimmed := 0
+	var last_f := int((packets[0] as Dictionary).get("f", 0))
+	for i in range(1, packets.size()):
+		var pk = packets[i]
+		if not (pk is Dictionary):
+			continue
+		var orig_f := int((pk as Dictionary).get("f", 0))
+		var new_f := orig_f - shift
+		var gap := new_f - last_f
+		if gap > GAP_TRIM_THRESHOLD:
+			var cut := gap - GAP_TRIM_MAX
+			shift += cut
+			new_f -= cut
+			trimmed += 1
+		(pk as Dictionary)["f"] = new_f
+		last_f = new_f
+	if trimmed > 0:
+		print(TAG, " 压缩回放长停顿 ", trimmed, " 处（帧空隙 > ", GAP_TRIM_THRESHOLD, " → ", GAP_TRIM_MAX, "）")
+	return trimmed
+
+
 func _on_replay_finished(_path: String) -> void:
 	_playback_accum = 0.0
+	_name_timeline.clear()
 	_refresh_stats_ui()
 	call_deferred("_free_replay_player_buffers")
 
 
 func _on_replay_progress(_played: int, _total: int) -> void:
 	pass
+
+
+## 回放里的名字按 team[team_id][index]["name"/"seat"] 逐段记录。
+## 游戏本身会在收到 name 包时更新 player.name_text；这里额外保留一份时间线，
+## 用于兜底：某些回放只更新了包里的名字/显示端没刷新时，至少统计面板和头顶名字
+## 能按“当前回放进度”显示到最新记录的名字（不会凭空造出回放里没有的名字）。
+func _build_name_timeline() -> void:
+	_name_timeline.clear()
+	if not is_instance_valid(ReplayPlayer):
+		return
+	var packets = ReplayPlayer.get("_packets")
+	if not (packets is Array):
+		return
+	var last := {}
+	for i in range(packets.size()):
+		var pk = packets[i]
+		if not (pk is Dictionary):
+			continue
+		var d = (pk as Dictionary).get("d", {})
+		if not (d is Dictionary):
+			continue
+		var data = (d as Dictionary).get("data", {})
+		if not (data is Dictionary):
+			continue
+		var team = (data as Dictionary).get("team", {})
+		if not (team is Dictionary):
+			continue
+		for tid in team:
+			var members = team[tid]
+			if not (members is Dictionary):
+				continue
+			for pi in members:
+				var info = members[pi]
+				if not (info is Dictionary):
+					continue
+				if not (info.has("name") or info.has("seat")):
+					continue
+				var key := "%d:%d" % [int(tid), int(pi)]
+				var prev: Dictionary = last.get(key, {"name": "", "seat": -1})
+				var nm := str(prev.get("name", ""))
+				var st := int(prev.get("seat", -1))
+				if info.has("name"):
+					nm = str(info.get("name", ""))
+				if info.has("seat"):
+					st = int(info.get("seat", -1))
+				if nm == str(prev.get("name", "")) and st == int(prev.get("seat", -1)):
+					continue
+				last[key] = {"name": nm, "seat": st}
+				var arr: Array = _name_timeline.get(key, [])
+				arr.append({"i": i, "name": nm, "seat": st})
+				_name_timeline[key] = arr
+
+
+func _name_state(key: String, cursor: int) -> Dictionary:
+	var out := {"name": "", "active": false, "seat": -1}
+	var arr: Array = _name_timeline.get(key, [])
+	for ev in arr:
+		if int(ev.get("i", 0)) >= cursor:
+			break
+		var nm := str(ev.get("name", ""))
+		var st := int(ev.get("seat", -1))
+		if not nm.is_empty():
+			out["name"] = nm
+		out["seat"] = st
+		out["active"] = st == 1 and not nm.is_empty()
+	return out
+
+
+func _sync_replay_names() -> void:
+	if _name_timeline.is_empty() or not is_instance_valid(ReplayPlayer):
+		return
+	var cursor := int(ReplayPlayer.get("played_count"))
+	for team_id in Game.teams:
+		var team = Game.teams[team_id]
+		if team == null:
+			continue
+		for player in team.players:
+			if player == null or not is_instance_valid(player):
+				continue
+			var st := _name_state("%d:%d" % [int(team_id), int(player.index)], cursor)
+			if bool(st.get("active", false)):
+				var want := str(st.get("name", ""))
+				if not want.is_empty() and str(player.name_text) != want:
+					player.name_text = want
 
 
 func _restore_replay_player() -> void:
@@ -1287,6 +1409,9 @@ func _collect_stat_players() -> Array:
 
 func _player_display_name(player) -> String:
 	var text := str(player.name_text).strip_edges()
+	if text.is_empty() and is_instance_valid(ReplayPlayer):
+		var st := _name_state("%d:%d" % [int(player.team.id), int(player.index)], int(ReplayPlayer.get("played_count")))
+		text = str(st.get("name", "")).strip_edges()
 	if text.is_empty():
 		text = str(player.player_name).strip_edges()
 	if text.is_empty():
@@ -1416,6 +1541,7 @@ func _refresh_stats_ui() -> void:
 	if str(ReplayPlayer.get("path")).is_empty():
 		return
 
+	_sync_replay_names()
 	if _stats_path != ReplayPlayer.path:
 		_stats_path = ReplayPlayer.path
 		_attack_events.clear()

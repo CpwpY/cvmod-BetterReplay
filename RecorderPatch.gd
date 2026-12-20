@@ -1,4 +1,4 @@
-extends "res://Game/ReplayRecorder.gd"
+﻿extends "res://Game/ReplayRecorder.gd"
 ## BetterReplay 的录制器补丁：接管自动清理逻辑。
 ## 读取 user://BetterReplay.json 里的 max_replays、锁定和收藏表，
 ## 超过上限时从最老的未锁定/未收藏回放开始删，最新一条和锁定/收藏的回放不动。
@@ -49,6 +49,266 @@ func _on_receive(data: Variant) -> void:
 	_record(data)
 
 
+
+## ============================ 本地动作自录（0.2.8） ============================
+## 回放只同步“别人”的 dig：自己发出的 dig 由权威/主机转给别人，不会回到自己；
+## _on_receive 录不到、_on_send/本地模式也没有自己的 dig（0.70.3 权威分支无 dig）。
+## 这里在本地直接监听本人球员的 on_player_dig，合成标准 unitInfo 包写进本地录像；
+## 再用 _record 过滤掉同一动作的回显/广播，避免重复。
+## 只影响本地录像，不走网络、不影响其他客户端。
+const BR_LOCAL_DIG_WINDOW := 8
+const BR_LOCAL_DIG_LOG_MAX := 64
+var _br_bound_players: Array = []
+var _br_local_keys: Dictionary = {}
+var _br_own_dig_log: Array = []
+var _br_inject_own := false
+
+
+func _ensure_connected() -> void:
+	super._ensure_connected()
+	if is_instance_valid(Game):
+		if not Game.on_start_game.is_connected(_br_on_game_start):
+			Game.on_start_game.connect(_br_on_game_start)
+		if not Game.game_ended.is_connected(_br_on_game_end):
+			Game.game_ended.connect(_br_on_game_end)
+		if not Game.on_back_title.is_connected(_br_on_game_end):
+			Game.on_back_title.connect(_br_on_game_end)
+	_br_bind_local_players()
+
+
+func _br_on_game_start() -> void:
+	_br_own_dig_log.clear()
+	_br_bind_local_players()
+	call_deferred("_br_bind_local_players")
+
+
+func _br_on_game_end() -> void:
+	_br_unbind_local_players()
+
+
+func _br_is_local_human(p) -> bool:
+	if p == null or not is_instance_valid(p):
+		return false
+	var team = p.get("team")
+	if team == null:
+		return false
+	var is_cur := false
+	if is_instance_valid(Game):
+		var cur = Game.get("cur_player")
+		is_cur = cur != null and p == cur
+	if not bool(p.get("is_local")) and not is_cur:
+		return false
+	var st = p.get("state")
+	if st != null and int(st) != 1:  # Player.State.Player == 1；AI/空位不接
+		return false
+	return true
+
+
+func _br_own_key(p) -> String:
+	var team = p.get("team")
+	if team == null:
+		return ""
+	return "%d:%d" % [int(team.id), int(p.get("index"))]
+
+
+func _br_connect_local_player(p) -> bool:
+	if not _br_is_local_human(p):
+		return false
+	if not p.has_signal("on_player_dig"):
+		return false
+	var key := _br_own_key(p)
+	if key == "":
+		return false
+	_br_local_keys[key] = true
+	if _br_bound_players.has(p):
+		return true
+	var cb := Callable(self, "_br_on_local_dig").bind(p)
+	if not p.on_player_dig.is_connected(cb):
+		p.on_player_dig.connect(cb)
+	_br_bound_players.append(p)
+	return true
+
+
+func _br_bind_local_players() -> void:
+	if not is_instance_valid(Game):
+		return
+	var players = Game.get("players")
+	if players is Array:
+		for p in players:
+			_br_connect_local_player(p)
+		return
+	var cur = Game.get("cur_player")
+	if cur != null:
+		_br_connect_local_player(cur)
+
+
+func _br_unbind_local_players() -> void:
+	for p in _br_bound_players:
+		if p != null and is_instance_valid(p) and p.has_signal("on_player_dig"):
+			var cb := Callable(self, "_br_on_local_dig").bind(p)
+			if p.on_player_dig.is_connected(cb):
+				p.on_player_dig.disconnect(cb)
+	_br_bound_players.clear()
+	_br_local_keys.clear()
+	_br_own_dig_log.clear()
+
+
+func _br_log_recent_own_dig(key: String, f: int, typ: int, cancel: bool) -> bool:
+	var lo := int(f) - BR_LOCAL_DIG_WINDOW
+	for i in range(_br_own_dig_log.size() - 1, -1, -1):
+		var e = _br_own_dig_log[i]
+		if int(e.get("f", -9999)) < lo:
+			break
+		if str(e.get("key", "")) == key and int(e.get("type", -1)) == typ and bool(e.get("cancel", false)) == cancel:
+			return true
+	return false
+
+
+func _br_remember_own_dig(key: String, f: int, typ: int, cancel: bool) -> void:
+	_br_own_dig_log.append({"key": key, "f": int(f), "type": typ, "cancel": cancel})
+	while _br_own_dig_log.size() > BR_LOCAL_DIG_LOG_MAX:
+		_br_own_dig_log.pop_front()
+
+
+func _br_packet_has_own_dig(key: String, f: int, typ: int, cancel: bool) -> bool:
+	if not (key in _br_local_keys):
+		return false
+	var parts := key.split(":")
+	if parts.size() != 2:
+		return false
+	var tid := int(parts[0])
+	var idx := int(parts[1])
+	var lo := int(f) - BR_LOCAL_DIG_WINDOW
+	for i in range(_packets.size() - 1, -1, -1):
+		var pk = _packets[i]
+		if not (pk is Dictionary):
+			continue
+		if int(pk.get("f", -99999)) < lo:
+			break
+		var d = pk.get("d", {})
+		if not (d is Dictionary):
+			continue
+		var data = d.get("data", {})
+		if not (data is Dictionary):
+			continue
+		var team = data.get("team", {})
+		if not (team is Dictionary):
+			continue
+		var members = team.get(tid, team.get(str(tid), null))
+		if not (members is Dictionary):
+			continue
+		var info = members.get(idx, members.get(str(idx), null))
+		if not (info is Dictionary) or not info.has("dig"):
+			continue
+		var dd = info["dig"]
+		if dd is Dictionary and int(dd.get("type", -1)) == typ and bool(dd.get("isCancel", false)) == cancel:
+			return true
+	return false
+
+
+func _br_on_local_dig(type, is_cancel, angle, length, p = null) -> void:
+	if not is_recording or _blocked_recording():
+		return
+	if p == null or not is_instance_valid(p) or not _br_is_local_human(p):
+		return
+	var key := _br_own_key(p)
+	if key == "":
+		return
+	var f := int(Engine.get_physics_frames())
+	var typ := int(type)
+	var canc := bool(is_cancel)
+	if _br_log_recent_own_dig(key, f, typ, canc):
+		return
+	if _br_packet_has_own_dig(key, f, typ, canc):
+		return
+	var dig_data := {"type": typ, "isCancel": canc}
+	if angle is Vector2 and (angle as Vector2).length() > 0.001:
+		dig_data["angle"] = [angle.x, angle.y]
+		dig_data["len"] = float(length)
+	var parts := key.split(":")
+	var tid := int(parts[0])
+	var idx := int(parts[1])
+	var packet := {"type": "unitInfo", "data": {"team": {tid: {idx: {"dig": dig_data}}}}}
+	# 先记日志再 _record，后续同动作回显/广播会被 _record 过滤
+	_br_remember_own_dig(key, f, typ, canc)
+	_br_inject_own = true
+	_record(packet)
+	_br_inject_own = false
+
+
+## 过滤掉“已本地自录”的本人 dig 回显/广播；保留同包里其他字段（ball/Game/别人/其他球员）。
+func _br_filter_duplicate_own_dig(data):
+	if not (data is Dictionary):
+		return data
+	var obj = data.get("data", null)
+	if not (obj is Dictionary):
+		return data
+	var team = obj.get("team", null)
+	if not (team is Dictionary) or team.is_empty():
+		return data
+	var now := int(Engine.get_physics_frames())
+	var hit := false
+	for tid in team:
+		var members = team[tid]
+		if not (members is Dictionary):
+			continue
+		for idx in members:
+			var info = members[idx]
+			if not (info is Dictionary) or not info.has("dig"):
+				continue
+			var key := "%d:%d" % [int(tid), int(idx)]
+			if not _br_local_keys.has(key):
+				continue
+			var dd = info["dig"]
+			if not (dd is Dictionary):
+				continue
+			if _br_log_recent_own_dig(key, now, int(dd.get("type", -1)), bool(dd.get("isCancel", false))):
+				hit = true
+				break
+		if hit:
+			break
+	if not hit:
+		return data
+	var copy: Dictionary = (data as Dictionary).duplicate(true)
+	var cdata = copy.get("data", {})
+	var cteam = cdata.get("team", {}) if cdata is Dictionary else {}
+	if cteam is Dictionary:
+		for tid in cteam.keys():
+			var cid := int(tid)
+			var cm = cteam[tid]
+			if not (cm is Dictionary):
+				continue
+			for idx in cm.keys():
+				var key2 := "%d:%d" % [cid, int(idx)]
+				if not _br_local_keys.has(key2):
+					continue
+				var cinfo = cm[idx]
+				if not (cinfo is Dictionary) or not cinfo.has("dig"):
+					continue
+				var cdd = cinfo["dig"]
+				if cdd is Dictionary and _br_log_recent_own_dig(key2, now, int(cdd.get("type", -1)), bool(cdd.get("isCancel", false))):
+					cinfo.erase("dig")
+					if cinfo.is_empty():
+						cm.erase(idx)
+			if cm.is_empty():
+				cteam.erase(tid)
+		if cteam.is_empty():
+			cdata.erase("team")
+	if cdata is Dictionary and cdata.is_empty():
+		return null
+	return copy
+
+
+## 所有录制来源（_on_send / _on_receive / 本地 _physics_process）最终都走 _record；
+## 在注入期间放行，其余时候把重复的本人 dig 过滤掉。
+func _record(data: Variant) -> void:
+	if not _br_inject_own:
+		data = _br_filter_duplicate_own_dig(data)
+		if data == null:
+			return
+	super._record(data)
+
+
 const BR_CONFIG_PATH := "user://BetterReplay.json"
 const TRAIN_FILE_PREFIX := "replay_train_"
 
@@ -61,6 +321,8 @@ func _is_training_session() -> bool:
 ## 训练录像单独命名/标注：replay_train_YYYYMMDD_HHMMSS.bin + 标题“训练录像｜…”，
 ## 与对局录像 replay_YYYYMMDD_HHMMSS.bin 区分开；列表/导出/收藏都按 replay_ 前缀兼容。
 func save(file_name: String = "") -> void:
+	if not _br_inject_own:
+		_br_own_dig_log.clear()
 	if file_name.is_empty() and _is_training_session():
 		var stamp: String = Time.get_datetime_string_from_system()
 		var clean: String = stamp.replace(":", "").replace("-", "").replace("T", "_")
@@ -73,6 +335,7 @@ func save(file_name: String = "") -> void:
 		_free_recorder_buffers()
 		return
 	super.save(file_name)
+	_br_own_dig_log.clear()
 	_free_recorder_buffers()
 
 

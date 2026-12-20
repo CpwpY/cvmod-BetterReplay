@@ -4,6 +4,22 @@
 
 ---
 
+## 0.2.8 更新（2026-12-21）：本地自录录制者自己的 dig（修“guest 无 dig”）
+
+- **问题**：0.70/0.71 回放里，录制者本人（guest）的 `dig` 永远是 0，而其他真人的 dig 都有（131511 逃亡 0 / CPY 14 / 零羽 2；193817 CPY 0 / 逃亡 17；171419 逃亡 0 / XLightGod 786 / 零羽 55）。玩家库因此只能对“别人的 dig”打一触标签（好一！/弹反/帝国/摘球）。
+- **根因**：`dig` 只由非权威玩家在 `build_player_reliable_data()` 的 `else` 分支上报；权威/主机收到别人 dig 只 `async_dig` 播放、不回传发送者；ReplayRecorder 只录收到的包/自己的广播，没有本地监听自己的 `on_player_dig`。`atk` 两分支都有所以不缺失；`jumpPress` 同 dig 一样只在 guest 分支，也缺（0.2.8 暂只补 dig）。
+- **修复**（`RecorderPatch.gd`）：
+  - 开局后绑定本地真人球员（`is_local`/`cur_player` 且 `state==Player`，不绑 AI/远端），监听 `on_player_dig`；
+  - 回调里合成标准包 `{"type":"unitInfo","data":{"team":{tid:{idx:{"dig":{"type","isCancel","angle","len"}}}}}}`，用 `_record()` 写进**本地录像**（`Engine.get_physics_frames()` 即触球帧）；只写本地、不发送网络、不影响其他玩家；
+  - 去重：同一 `team:idx` 在 ±8 帧内已有相同 `dig`（回显/本地上报）就跳过；并重写 `_record()`，把所有来源里“已本地自录”的本人 dig 回显/广播过滤掉（保留同包的 ball/Game/其他球员），避免权威/本地模式下重复；
+  - 角度/长度：`angle != 0` 时带 `angle`/`len`，零角度只带 `type/isCancel`。
+- **实测**（`br_p1_test`）：本地 fake 球员（Team 1 / idx 2 / Player）绑定成功；远端/AI 不绑定；触发 `on_player_dig` 写入 1 包；同帧重复触发不重复写；带 ball 的回显包只保留 ball、去掉 own dig；只有 own dig 的回显包整包丢弃；远端（队 2）dig 正常保留；带 `angle/len` 的 dig 正确写入；unbind 清空绑定/日志。
+- **注意**：
+  - 只对 **BetterReplay 0.2.8+ 录的新回放**生效；旧回放（131511/171419/193817 等）自身没有本人 dig，无法补；旧文件仍按原样（玩家库继续标 `untrusted`，或用手上的 `.skills.json` 侧车补——见 `player_db/策划稿_修复回放guest无dig_20261221.md` 的 P0）。
+  - `jumpPress` 仍未自录（玩家库暂不用；后续可同机制补）。
+  - 不改 `.bin` format/version，不改网络协议；ReplayPlayer 0.70+ 直接认 `dig` 包。
+- **如何确认新回放修好了**：录一局后看玩家库 `actions.csv` 里录制者本人（guest/host）`dig` 数 >0，约等于 `.skills.json` 的 `ev=="dig"` 数；回放播放无重复 dig/无报错。
+
 ## 0.2.7 更新（2026-12-20）：服务器托管房里“非权威房主”回放整局无球/无比分
 
 - **根因（CPY 自己的回放 `replay_20261220_131510.bin`）**：这是一场**服务器托管房**（`meta.player_names` 里有 `服务器托管`，`authority_id` 是服务器/agent 而不是房主 CPY）。原版 `ReplayRecorder` 按“房主 = 权威”设计：

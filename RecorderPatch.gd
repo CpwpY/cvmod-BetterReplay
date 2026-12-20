@@ -3,6 +3,52 @@ extends "res://Game/ReplayRecorder.gd"
 ## 读取 user://BetterReplay.json 里的 max_replays、锁定和收藏表，
 ## 超过上限时从最老的未锁定/未收藏回放开始删，最新一条和锁定/收藏的回放不动。
 
+
+## 本机是不是“游戏权威”（负责发球/比分/全部球员数据）。
+## 注意区分“房间 host”和“游戏权威”：0.71 的服务器托管房（服务器托管/agent）里，
+## 玩家 CPY 可以是 Steam 房主（is_room_host=true），但权威是服务器/agent（authority_id 不同）。
+## 这种房间如果按“房主就记自己发出的包”来录，只能录到房主自己的 team 包（没有 ball/Game），
+## 回放就会整局球悬空、比分不动。
+func _br_is_game_authority() -> bool:
+	if not is_instance_valid(Game):
+		return false
+	# 在线房间以 is_authority / authority_id 为准；local_authoritative 可能残留（离线/本地模式用过），
+	# 在线时不能拿它判断。
+	if bool(Game.get("is_in_room")) or bool(Game.get("is_online_game_started")):
+		if bool(Game.get("is_authority")):
+			return true
+		var info = Game.get("current_room_info")
+		if info is Dictionary and info.has("authority_id"):
+			return int(info["authority_id"]) == int(Game.peer_id)
+		# 没有 authority_id 字段的旧协议（普通 Steam/LAN 房主）：房间 host 就是权威
+		return bool(Game.get("is_room_host"))
+	if bool(Game.get("is_authority")):
+		return true
+	return is_instance_valid(ServerProcessor) and bool(ServerProcessor.get("local_authoritative"))
+
+
+## 只有本机是游戏权威时，_on_send 录到的广播才包含 ball/Game/全部 team；
+## 非权威房主/客户端发给权威的包只有自己的 team，不能作为回放源（改由 _on_receive 录权威下发）。
+func _on_send(_type: String, data: Variant) -> void:
+	if not is_instance_valid(Game) or not Game.is_room_host:
+		return
+	if not _br_is_game_authority():
+		return
+	_record(data)
+
+
+## 非权威房主（服务器托管房）会和普通 guest 一样收到权威下发的完整 unitInfo；
+## 记录它。权威房主自己发出的广播已由 _on_send 记录，忽略回包避免重复。
+func _on_receive(data: Variant) -> void:
+	if not (data is Dictionary):
+		return
+	if str(data.get("type", "")) != "unitInfo":
+		return
+	if is_instance_valid(Game) and Game.is_room_host and _br_is_game_authority():
+		return
+	_record(data)
+
+
 const BR_CONFIG_PATH := "user://BetterReplay.json"
 const TRAIN_FILE_PREFIX := "replay_train_"
 

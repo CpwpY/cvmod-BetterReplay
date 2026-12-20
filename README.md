@@ -4,12 +4,26 @@
 
 ---
 
+## 0.2.7 更新（2026-12-20）：服务器托管房里“非权威房主”回放整局无球/无比分
+
+- **根因（CPY 自己的回放 `replay_20261220_131510.bin`）**：这是一场**服务器托管房**（`meta.player_names` 里有 `服务器托管`，`authority_id` 是服务器/agent 而不是房主 CPY）。原版 `ReplayRecorder` 按“房主 = 权威”设计：
+  - `_on_send` 只要 `Game.is_room_host` 就记录，但 CPY 作为非权威房主发给权威的包只有**自己的 `team` 包**（`1:2` 的 pos/vel/name/ping），没有 `ball`、没有 `Game`、没有其他球员；
+  - `_on_receive` 只要 `Game.is_room_host` 就 return，把权威（服务器/agent）下发的完整 `unitInfo` 全丢掉。
+  - 结果 CPY 自己的回放 51,553 个包全是 `team` 包（只含 1:2），`with_ball=0`、`with_game=0`、`score` 事件 0 → 整局球停在初始位置、比分 0:0。逃亡是 guest，`_on_receive` 正常录到权威广播，所以他的文件有球/比分（只有局间 18.5s 空帧问题，已在 0.2.5 修）。
+- **修复**：`RecorderPatch.gd` 重写 `_on_send`/`_on_receive`，新增 `_br_is_game_authority()`（在线时以 `is_authority`/`authority_id` 为准，不能拿可能残留的 `local_authoritative` 判断）：
+  - 权威房主：照旧 `_on_send` 记录自己广播、忽略回包；
+  - **非权威房主（服务器托管房）**：`_on_send` 不录自己的 team 包，`_on_receive` 录权威下发的完整 `unitInfo`（与 guest 一样）；
+  - guest：照旧录 `_on_receive`；
+  - 本地离线模式：走 `_physics_process` 的 `build_local_sync_packet`，不受影响。
+- 模拟验证（BetterReplay 0.2.7 测试）：托管房主 `_br_is_game_authority()=false` → 只记录收到的权威包（keys=`["ball","Game","team"]`）；权威房主 → 只记录自己发出的广播；guest → 记录收到的广播。
+- **注意**：CPY 已经录坏的 `replay_20261220_131510.bin` 里没有球/比分数据，无法事后补回；更新 0.2.7 后重录一局才有完整回放。逃亡发来的 `replay_20261220_131511.bin` 本身有完整数据，用 0.2.7 可直接看（局间空档已压短）。
+
 ## 0.2.6 更新（2026-12-20）：主机端整局卡住（开局 timeScale=0）/ Engine 时间尺度残留
 
 - 在 0.2.5 的基础上，回放一开始（`replay_started`）就强制清掉 `Game.is_stop`、`Game.time_scale<=0`、`Game.command_time_scale<=0`，并额外把 **`Engine.time_scale<=0` 直接拉回 1.0**（以前只改 `Game.time_scale`，正常会同步 Engine；极端暂停/切场景残留时 Engine 可能还停在 0）。
 - 针对**主机端录的回放**：主机从开局 loading 开始录，文件开头可能带 `timeScale=0` 包；0.2.3（没守卫）一进场就被冻住，整局球悬空、比分不动；0.2.6 在回放开始时清掉、每帧守卫继续兜底。
 - 0.2.5 的“局间空帧压缩（>1.5s→0.4s）+ 名字时间线”保留。
-- 说明：CPY 自己的 `.bin` 这次没有提供，以上是对“整局卡住”最可能原因的修复；若更新 0.2.6 后 CPY 自己的回放仍整局不动，请把 CPY 的 `replay_*.bin` 发来（可定位是否某包/空帧/缺少数据）。
+- 说明：0.2.6 写的时候还没拿到 CPY 自己的 `.bin`；之后拿到 `replay_20261220_131510.bin`，已定位真正根因（托管房非权威房主只录到自己的 team 包）并在 **0.2.7** 修复。
 
 ## 0.2.5 更新（2026-12-20）：修“局间长停顿球停在空中” + 回放名字时间线
 

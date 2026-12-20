@@ -147,6 +147,9 @@ func _guard_replay_runtime() -> void:
 		Game.time_scale = 1.0
 	if float(Game.get("command_time_scale")) <= 0.0001:
 		Game.command_time_scale = 1.0
+	# 极端情况：Game.time_scale 已是 1，但 Engine.time_scale 仍停在 0（残留暂停/切场景）
+	if Engine.time_scale <= 0.0001:
+		Engine.time_scale = 1.0
 	if absf(_speed - 1.0) < 0.0001:
 		if not ReplayPlayer.is_physics_processing():
 			ReplayPlayer.set_physics_process(true)
@@ -406,11 +409,27 @@ func _on_replay_started(_path: String) -> void:
 	_playback_accum = 0.0
 	_compress_replay_gaps()
 	_build_name_timeline()
+	_force_unstick_replay()
 	_stats_path = ""
 	_attack_events.clear()
 	_stats_signature = ""
 	_stats_rows.clear()
 	_refresh_stats_ui()
+
+
+func _force_unstick_replay() -> void:
+	# 主机端录的回放可能从开局 loading 的 timeScale=0 包开始；旧版 0.2.3 没守卫，
+	# 一进场就被冻住、整局球悬空/比分不动。回放一开始就先把残留暂停清掉。
+	if bool(Game.get("is_stop")):
+		Game.is_stop = false
+	if float(Game.get("time_scale")) <= 0.0001:
+		Game.time_scale = 1.0
+	if float(Game.get("command_time_scale")) <= 0.0001:
+		Game.command_time_scale = 1.0
+	if Engine.time_scale <= 0.0001:
+		Engine.time_scale = 1.0
+	if is_instance_valid(ReplayPlayer) and absf(_speed - 1.0) < 0.0001 and not ReplayPlayer.is_physics_processing():
+		ReplayPlayer.set_physics_process(true)
 
 
 func _compress_replay_gaps() -> int:

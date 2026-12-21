@@ -4,6 +4,28 @@
 
 ---
 
+## 0.2.9 修复（2026-12-22）：在线主机/客机录制者本人没有 dig（0.2.8 绑定时机 bug）
+
+- **现象**：2026-12-22 导出的新批次（0.70.6 / 0.72.6）里，录制者本人仍无 dig：CpwpY 在 `20261221_232152`、`20261222_000812`（host）与 `20261219_165427`、`20261219_171149`（guest）四场 `dig_actions=0`，而其他真人都有 dig；玩家库只能把 CpwpY 的一触标为不可信（合并 CPY 后 4 个新场仍无法用于一触统计）。
+- **两层原因**：
+  1. 录制机当时实际安装的是 **0.2.3**（旧版无自录 dig）；0.2.8 的思路本身要装上才生效。
+  2. **0.2.8 的绑定时机有 bug**：只在 `Game.on_start_game` 信号里绑定一次 + 一次 `call_deferred`。在线开局 `start_online_game()` 先 `await start_game()`（发出 `on_start_game`）→ 之后才 `load_new_player()` / 设置 `Game.cur_player`；0.2.8 在信号时 `Game.players` 还是空的，`_br_bind_local_players()` 见到空 Array 直接 return，连 `cur_player` 兜底都不看 → 本机真人一个也没绑上，`_br_on_local_dig` 永远不触发。离线实测 0.72.6 同样复现：`after start_game: rec_recording=true packets=11 bound=0 local_keys={}`（false 绑定）。
+  3. 线上 **guest** 的 `Player.dig()` 在 `Game.is_host_handler=false` 时可能提前 return，`on_player_dig` 不发射；只监听该信号的 0.2.8 对客机也不可靠。
+- **0.2.9 修复**（`RecorderPatch.gd`）：
+  - **持续轻量重绑**：录制器 `_process` 在 `is_recording / is_in_room / is_game_started` 期间每 2 帧调用 `_br_bind_local_players()`；`_record()` 入口也会先绑一次。候选 = `Game.players` + `Game.cur_player` + `Game.cur_player_2p`，不再因 `players` 为空提前 return；每次重建 `_br_local_keys`，换队/换位后旧 key 不会被当成本人。`Game.game_ended/on_back_title` 置 `_br_ended` 停止轮询，下一局 `on_start_game` 复位。
+  - **主机（权威）自录**：本机真人 `on_player_dig` → 合成标准 `unitInfo.data.team[tid][idx].dig` 包 `_record()` 写入本地录像（与 0.2.8 同格式；含 type/isCancel/angle/len）；±8 帧重复过滤继续保留，`_record()` 过滤广播/回显里的重复本人 dig。
+  - **客机 / 非权威房主自录**：`_on_send("to_host", data)` 里不录整包（只含自己 team，会成坏回放），改为从发出的 `data.team` 中只提取 `_br_local_keys` 本人槽位的 `dig`，合成同样标准包写本地录像；不取别人的 dig。它和 `on_player_dig` 两个入口谁先到谁注入，后到的被 ±8 帧日志/包检查去重。
+- **实测**（当前 Steam 游戏 **0.72.6**、Godot 4.6、隔离 appdata + headless，工作区 0.2.9）：
+  - 修复前（0.2.8）：开局后 `bound=0 local_keys={}`，手动触发 `on_player_dig` 后 `found_own_dig_packets=0`。
+  - 修复后（0.2.9）：开局后 `bound=1 local_keys={"1:1":true}`；触发 `on_player_dig` → 写入 1 个本人 dig 包（`f=162, tid=1, idx=1, type=0`）；同动作重复触发不再增加；主动 `_br_unbind_local_players()` 后等 6 帧自动重绑回 `bound=1/keys={"1:1":true}`。
+  - 客机路径：模拟 `_on_send("to_host", {team:{1:{1:{dig:type1},2:{dig:type0}}}})` → 只注入本人 `1:1` 的 type1 包，`1:2` 别人的 dig 未被写入；随后同一 `on_player_dig(type1)` 被去重，不重复；再来一个不同的 `type0` 正常新增。
+- **注意**：
+  - **已有的四场新回放仍然没有 CpwpY 的 dig，无法事后补**（只能按不可信处理；要用一触标签需等修复后新录的场次）。请更新到 **0.2.9**（并确认设置/市场版本）后再录。
+  - 本次只修录制侧；玩家库 `.skills.json` 自动接入仍是 P0 未做；验证新录像：玩家库 `actions.csv` 里录制者本人 `dig` 数 >0（或 `dig_actions>=1` 且可信），回放播放无重复 dig。
+  - 不改 `.bin` 格式/网络协议；只写本地录像。
+
+---
+
 ## 0.2.8 更新（2026-12-21）：本地自录录制者自己的 dig（修“guest 无 dig”）
 
 - **问题**：0.70/0.71 回放里，录制者本人（guest）的 `dig` 永远是 0，而其他真人的 dig 都有（131511 逃亡 0 / CPY 14 / 零羽 2；193817 CPY 0 / 逃亡 17；171419 逃亡 0 / XLightGod 786 / 零羽 55）。玩家库因此只能对“别人的 dig”打一触标签（好一！/弹反/帝国/摘球）。

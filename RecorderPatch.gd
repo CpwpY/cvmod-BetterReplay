@@ -1,4 +1,4 @@
-﻿extends "res://Game/ReplayRecorder.gd"
+extends "res://Game/ReplayRecorder.gd"
 ## BetterReplay 的录制器补丁：接管自动清理逻辑。
 ## 读取 user://BetterReplay.json 里的 max_replays、锁定和收藏表，
 ## 超过上限时从最老的未锁定/未收藏回放开始删，最新一条和锁定/收藏的回放不动。
@@ -28,13 +28,17 @@ func _br_is_game_authority() -> bool:
 
 
 ## 只有本机是游戏权威时，_on_send 录到的广播才包含 ball/Game/全部 team；
-## 非权威房主/客户端发给权威的包只有自己的 team，不能作为回放源（改由 _on_receive 录权威下发）。
+## 非权威房主/客户端发给权威的包只有自己的 team，不能作为整包回放源（改由 _on_receive 录权威下发）。
+## 但非权威客户端发出的 to_host 包里带有「本人 dig」（0.70.6/0.72.x 的 guest 流程）：
+## 不录整包，只提取本人 dig 合成标准 unitInfo 包自录（修复 guest 录制者无 dig）。
 func _on_send(_type: String, data: Variant) -> void:
-	if not is_instance_valid(Game) or not Game.is_room_host:
+	if not is_instance_valid(Game):
 		return
-	if not _br_is_game_authority():
+	if Game.is_room_host and _br_is_game_authority():
+		_br_bind_local_players()
+		_record(data)
 		return
-	_record(data)
+	_br_record_own_dig_from_outgoing(data)
 
 
 ## 非权威房主（服务器托管房）会和普通 guest 一样收到权威下发的完整 unitInfo；
@@ -62,6 +66,8 @@ var _br_bound_players: Array = []
 var _br_local_keys: Dictionary = {}
 var _br_own_dig_log: Array = []
 var _br_inject_own := false
+var _br_ended := false
+var _br_bind_checks := 0
 
 
 func _ensure_connected() -> void:
@@ -76,13 +82,31 @@ func _ensure_connected() -> void:
 	_br_bind_local_players()
 
 
+## 在线开局时 on_start_game 发出时本机真人 Player 节点可能还没建好（start_online_game 在信号之后才 load_new_player）；
+## 0.2.8 只在 on_start_game + 一次 deferred 里绑定，导致在线主机/客机经常一个都没绑上（主机无 dig 的根因）。
+## 这里每帧轻量重绑/纠正（只检查至多 6 个 Player 节点，已连接则直接跳过），确保新赛季/换人/后创建的本人节点都能接上。
+func _process(_delta: float) -> void:
+	if _br_ended:
+		return
+	if not is_instance_valid(Game):
+		return
+	if not (is_recording or bool(Game.get("is_in_room")) or bool(Game.get("is_game_started"))):
+		return
+	_br_bind_checks += 1
+	# 每 2 帧足够快（首次 dig 前必然已完成）；避免无谓开销
+	if (_br_bind_checks & 1) == 0:
+		_br_bind_local_players()
+
+
 func _br_on_game_start() -> void:
+	_br_ended = false
 	_br_own_dig_log.clear()
 	_br_bind_local_players()
 	call_deferred("_br_bind_local_players")
 
 
 func _br_on_game_end() -> void:
+	_br_ended = true
 	_br_unbind_local_players()
 
 
@@ -132,14 +156,28 @@ func _br_connect_local_player(p) -> bool:
 func _br_bind_local_players() -> void:
 	if not is_instance_valid(Game):
 		return
+	var candidates: Array = []
 	var players = Game.get("players")
 	if players is Array:
 		for p in players:
-			_br_connect_local_player(p)
-		return
+			if p != null and not candidates.has(p):
+				candidates.append(p)
 	var cur = Game.get("cur_player")
-	if cur != null:
-		_br_connect_local_player(cur)
+	if cur != null and not candidates.has(cur):
+		candidates.append(cur)
+	var cur2 = Game.get("cur_player_2p")
+	if cur2 != null and not candidates.has(cur2):
+		candidates.append(cur2)
+	for p in candidates:
+		_br_connect_local_player(p)
+	# 重建本人占位表：若本机玩家换队/换座位，旧 key 不能继续被当作“本人”去注入/过滤。
+	var live_keys: Dictionary = {}
+	for p in _br_bound_players:
+		if p != null and is_instance_valid(p) and _br_is_local_human(p):
+			var k := _br_own_key(p)
+			if k != "":
+				live_keys[k] = true
+	_br_local_keys = live_keys
 
 
 func _br_unbind_local_players() -> void:
@@ -214,17 +252,29 @@ func _br_on_local_dig(type, is_cancel, angle, length, p = null) -> void:
 	var key := _br_own_key(p)
 	if key == "":
 		return
-	var f := int(Engine.get_physics_frames())
 	var typ := int(type)
 	var canc := bool(is_cancel)
-	if _br_log_recent_own_dig(key, f, typ, canc):
-		return
-	if _br_packet_has_own_dig(key, f, typ, canc):
-		return
 	var dig_data := {"type": typ, "isCancel": canc}
 	if angle is Vector2 and (angle as Vector2).length() > 0.001:
 		dig_data["angle"] = [angle.x, angle.y]
 		dig_data["len"] = float(length)
+	_br_inject_own_dig(key, dig_data)
+
+
+## 取本人 dig 的权威数据（已绑定本人的 key、未结束对局）：
+## 同时服务主机 on_player_dig 回调与客机 to_host 发包提取，两个入口谁先到谁注入，后者被日志/包检查去重。
+func _br_inject_own_dig(key: String, dig_data: Dictionary) -> void:
+	if not is_recording or _blocked_recording():
+		return
+	if not _br_local_keys.has(key):
+		return
+	var typ := int(dig_data.get("type", 0))
+	var canc := bool(dig_data.get("isCancel", false))
+	var f := int(Engine.get_physics_frames())
+	if _br_log_recent_own_dig(key, f, typ, canc):
+		return
+	if _br_packet_has_own_dig(key, f, typ, canc):
+		return
 	var parts := key.split(":")
 	var tid := int(parts[0])
 	var idx := int(parts[1])
@@ -234,6 +284,39 @@ func _br_on_local_dig(type, is_cancel, angle, length, p = null) -> void:
 	_br_inject_own = true
 	_record(packet)
 	_br_inject_own = false
+
+
+## 非权威客户端（guest / 托管房非权威房主）的 dig 由 dig_rpc → ServerProcessor.sync_now() → _on_send("to_host", data) 发出；
+## 线上 guest 的 Game.is_host_handler=false，Player.dig() 可能在 emit on_player_dig 之前就 return（0.70.6/0.72.x）；
+## 所以不能只靠 on_player_dig：从本机发出的 team 包里提取本人的 dig，合成标准 unitInfo 包自录。
+## 注意：只提取 _br_local_keys 里的本人槽位，不录整包（to_host 包没有 ball/Game，整包录会变坏回放）。
+func _br_record_own_dig_from_outgoing(data) -> void:
+	if not is_recording or _blocked_recording():
+		return
+	if not (data is Dictionary):
+		return
+	var obj = data.get("data", null)
+	if not (obj is Dictionary):
+		return
+	var team = obj.get("team", null)
+	if not (team is Dictionary):
+		return
+	for tid in team:
+		var members = team[tid]
+		if not (members is Dictionary):
+			continue
+		for idx in members:
+			var key := "%d:%d" % [int(tid), int(idx)]
+			if not _br_local_keys.has(key):
+				continue
+			var info = members[idx]
+			if not (info is Dictionary) or not info.has("dig"):
+				continue
+			var raw = info["dig"]
+			if not (raw is Dictionary) or int(raw.get("type", -1)) < 0:
+				continue
+			var dig_data: Dictionary = raw.duplicate(true)
+			_br_inject_own_dig(key, dig_data)
 
 
 ## 过滤掉“已本地自录”的本人 dig 回显/广播；保留同包里其他字段（ball/Game/别人/其他球员）。
@@ -303,6 +386,8 @@ func _br_filter_duplicate_own_dig(data):
 ## 在注入期间放行，其余时候把重复的本人 dig 过滤掉。
 func _record(data: Variant) -> void:
 	if not _br_inject_own:
+		if not _br_ended and is_instance_valid(Game):
+			_br_bind_local_players()
 		data = _br_filter_duplicate_own_dig(data)
 		if data == null:
 			return

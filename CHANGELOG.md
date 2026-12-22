@@ -1,5 +1,13 @@
 # BetterReplay 更新日志
 
+## 0.4.0 — 2026-12-23（数据完整性）
+
+- 主机/房主权威录制：除本人外补录所有 `state=Player` 远端真人被游戏实际接受后的 `on_player_dig`（含 typed 与角度定向 dig）；被拒/锁期无信号不录、不猜窗，AI 不录；权威主机回放可用于完整 dig 主数据。
+- 客机/非权威本人自录：修复角度定向 dig（出站只有 angle/len）被漏录及回显去重不匹配；归一化为权威执行口径 `type:0,isCancel:false,angle,len`；所有客机本人合成 dig 加 `brUnverified:true`（无权威回执，下游可隔离）；权威录制/本人不加。
+- SkillMonitor 侧车 v2 加法扩展（不改原 events/v/schema）：`probe_features:["raw_actions_v1","type_loss_annotation_v1"]`、`raw_actions`（真实收发 unitInfo 的 atk/dig 原始载荷、方向、类型缺失与推导标签）、`raw_results`（perfectBlock/perfectBlockRequest 事件）。缺失 type 的角度包标 `CustomAngle` 并注明推导依据，不伪装原始类型。
+- 0.72.10 真实双进程 LAN 验证：host raw 含 2 条被接受的客机 dig（含角度），不含被拒首条、无重复；guest raw 3 条合成均带 `brUnverified`；两侧保存录像可实际播放；raw_actions/raw_results 覆盖实发角度/typed 攻击与完美拦网成功事件。
+- 原始 `.bin` 角度攻击的类型丢失属游戏端序列化限制（mod 不能恢复原 Normal/Kill）；旧录像缺 dig/旧侧车缺口不可补；仅修复今后录制并为旧数据提供明确可用性边界。
+
 ## 0.3.0 — 2026-12-23
 
 - 新增设置项「导出成功后，自动删除本地未锁定的回放」：默认关闭；开启后仅当本次导出（所选或全部）的每局 `.bin`、`.title`、`.skills.json` 全部复制并 SHA-256 校验成功，且整次导出无失败/部分失败，才删除未锁定/未收藏且未在播放的本地回放；同步删侧车与标题并刷新列表/占用。

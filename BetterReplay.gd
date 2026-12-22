@@ -27,6 +27,8 @@ const FRAME_EPS := 0.0005
 ## 表现就是球停在空中、比分不动）；这里在回放开始时把超长空隙压短。
 const GAP_TRIM_THRESHOLD := 90
 const GAP_TRIM_MAX := 24
+## 0.72.10 Player._show_perfect_outline 的 Tween 正常 0.5s 清除；这里只做回放侧兜底。
+const REPLAY_OUTLINE_FALLBACK_SEC := 0.7
 const FAV_FILTER_EMPTY := "★ 还没有收藏的回放"
 const RECORDER_STATE_KEYS := [
 	"dir_path", "enabled", "is_recording", "recorded_count",
@@ -77,6 +79,9 @@ var _stats_path := ""
 var _attack_events: Array = []
 var _stats_poll_next_ms := 0
 var _name_timeline: Dictionary = {}
+var _last_replay_played := -1
+var _last_replay_dragging := false
+var _replay_outline_watch: Dictionary = {}
 
 
 # ============================ 生命周期 ============================
@@ -114,10 +119,11 @@ func uninstall(_mod_root: String) -> void:
 		DirAccess.remove_absolute(CONFIG_PATH)
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if not _booted:
 		return
 	_guard_replay_runtime()
+	_monitor_replay_runtime_fx(delta)
 	_ensure_recorder_patch()
 	_ensure_skill_monitor()
 	_ensure_auto_record_periodic()
@@ -137,12 +143,16 @@ func _process(_delta: float) -> void:
 
 ## 0.70.3/0.70.4 房间收尾/回到标题会留下 time_scale=0 / is_stop=true；
 ## 回放开始后若它们又被置上，ReplayPlayer 会整段不推进（球停在上空、比分不动）。
-## 这里只修“非正时间尺度/暂停残留”，不碰回放自身的慢动作 timeScale（如 0.4）。
+## 只修非暂停状态下的非正时间尺度残留。原生回放栏暂停就是 Game.is_stop=true
+## + time_scale=0；0.2.9 在这里每帧清掉它，导致 0.72.10 回放暂停按钮无效。
+## 开播时的一次性清残留仍由 _force_unstick_replay() 负责；暂停期间不再接管。
 func _guard_replay_runtime() -> void:
 	if not is_instance_valid(ReplayPlayer) or not ReplayPlayer.is_playing:
 		return
 	if bool(Game.get("is_stop")):
-		Game.is_stop = false
+		# 0.72.10 完美拦网的描边 Tween 会被 time_scale=0 冻结；暂停时主动收掉残留。
+		_clear_replay_perfect_outlines()
+		return
 	if float(Game.get("time_scale")) <= 0.0001:
 		Game.time_scale = 1.0
 	if float(Game.get("command_time_scale")) <= 0.0001:
@@ -153,6 +163,74 @@ func _guard_replay_runtime() -> void:
 	if absf(_speed - 1.0) < 0.0001:
 		if not ReplayPlayer.is_physics_processing():
 			ReplayPlayer.set_physics_process(true)
+
+
+## 0.72.10 的完美拦网成功描边：Player._show_perfect_outline() 置 defend.perfect_outline=true，
+## 由 0.5s Tween 回调清除；ReplayPlayer.stop()/seek()/暂停/倍速切换都不清它。
+## 回放侧在生命周期节点主动清掉；旧版本没有该方法时自动跳过。
+func _clear_replay_perfect_outlines() -> void:
+	_replay_outline_watch.clear()
+	if not is_instance_valid(Game):
+		return
+	for player in Game.players:
+		if player != null and is_instance_valid(player) and player.has_method("_clear_perfect_outline"):
+			player.call("_clear_perfect_outline")
+
+
+## 回放中用户拖动/点击进度条：ReplayBar 平时用 set_value_no_signal 更新进度，
+## 能触发 value_changed 的只有用户 seek。
+func _on_replay_progress_scrubbed(_value: float) -> void:
+	if _booted and is_instance_valid(ReplayPlayer) and ReplayPlayer.is_playing:
+		_clear_replay_perfect_outlines()
+		_replay_outline_watch.clear()
+
+
+## 回放运行期特效兜底：
+## 1) 拖动 seek 或进度回跳/大跳后清掉上一位置的完美拦网描边；
+## 2) 正常情况下游戏 Tween 0.5s 自己清除；若计时器被冻结/丢失，0.7s 后回收，
+##    新一次成功会创建新 Tween，计时随之重置，不会把正常新特效提前清掉。
+func _monitor_replay_runtime_fx(delta: float) -> void:
+	if not is_instance_valid(ReplayPlayer) or not ReplayPlayer.is_playing:
+		_last_replay_played = -1
+		_last_replay_dragging = false
+		_replay_outline_watch.clear()
+		return
+	if bool(Game.get("is_stop")):
+		return
+	var played := int(ReplayPlayer.get("played_count"))
+	var dragging := bool(ReplayPlayer.get("_is_dragging"))
+	var seeked := dragging or _last_replay_dragging
+	if _last_replay_played >= 0 and (played < _last_replay_played or played - _last_replay_played > 90):
+		seeked = true
+	_last_replay_played = played
+	_last_replay_dragging = dragging
+	if seeked:
+		_clear_replay_perfect_outlines()
+		return
+	var next_watch: Dictionary = {}
+	for player in Game.players:
+		if player == null or not is_instance_valid(player) or not player.has_method("_clear_perfect_outline"):
+			continue
+		var defend_node = player.get("defend")
+		if defend_node == null or not is_instance_valid(defend_node):
+			continue
+		if not bool(defend_node.get("perfect_outline")):
+			continue
+		var key := player.get_instance_id()
+		var tween = player.get("_perfect_outline_tween")
+		var token: int = 0
+		if tween != null and is_instance_valid(tween):
+			token = int(tween.get_instance_id())
+		var elapsed: float = delta
+		if _replay_outline_watch.has(key):
+			var rec: Dictionary = _replay_outline_watch[key]
+			if int(rec.get("tween", -1)) == token:
+				elapsed = float(rec.get("elapsed", 0.0)) + delta
+		if elapsed >= REPLAY_OUTLINE_FALLBACK_SEC:
+			player.call("_clear_perfect_outline")
+			continue
+		next_watch[key] = {"tween": token, "elapsed": elapsed}
+	_replay_outline_watch = next_watch
 
 
 func _physics_process(_delta: float) -> void:
@@ -410,6 +488,9 @@ func _on_replay_started(_path: String) -> void:
 	_compress_replay_gaps()
 	_build_name_timeline()
 	_force_unstick_replay()
+	_clear_replay_perfect_outlines()
+	_last_replay_played = int(ReplayPlayer.get("played_count")) if is_instance_valid(ReplayPlayer) else -1
+	_last_replay_dragging = false
 	_stats_path = ""
 	_attack_events.clear()
 	_stats_signature = ""
@@ -463,6 +544,9 @@ func _compress_replay_gaps() -> int:
 func _on_replay_finished(_path: String) -> void:
 	_playback_accum = 0.0
 	_name_timeline.clear()
+	_clear_replay_perfect_outlines()
+	_last_replay_played = -1
+	_last_replay_dragging = false
 	_refresh_stats_ui()
 	call_deferred("_free_replay_player_buffers")
 
@@ -592,6 +676,8 @@ func _drive_replay_player() -> void:
 func _on_speed_selected(index: int) -> void:
 	if index < 0 or index >= SPEEDS.size():
 		return
+	if is_instance_valid(ReplayPlayer) and ReplayPlayer.is_playing:
+		_clear_replay_perfect_outlines()
 	_speed = _normalize_speed(float(SPEEDS[index]))
 	_playback_accum = 0.0
 	_save_config()
@@ -1246,6 +1332,9 @@ func _ensure_replay_bar_ui() -> void:
 		return
 	_remove_bar_controls()
 	_replay_bar = bar as Control
+	var progress_bar = bar.get("progress")
+	if progress_bar is Range and not progress_bar.value_changed.is_connected(_on_replay_progress_scrubbed):
+		progress_bar.value_changed.connect(_on_replay_progress_scrubbed)
 	var hbox = bar.find_child("HBox", true, false)
 	if hbox == null or not (hbox is HBoxContainer):
 		_replay_bar = null

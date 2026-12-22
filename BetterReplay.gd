@@ -21,6 +21,7 @@ const DEFAULT_MAX_REPLAYS := 20
 const MAX_LIMIT := 999
 const COPY_CHUNK := 131072
 const FRAME_EPS := 0.0005
+const AUTO_DELETE_CONFIG_KEY := "auto_delete_after_export"
 ## 录制端在“一局结束等待下一局/暂停”期间会停止发包：ReplayPlayer 的帧号是
 ## Engine.get_physics_frames()，于是回放里出现几秒到几十秒的空帧段。
 ## 回放按帧号逐帧推进，遇到这种空隙就会原地等这么久（同时游戏 timeScale=0，
@@ -39,6 +40,7 @@ var _booted := false
 var _mod_root := ""
 var _max_replays := DEFAULT_MAX_REPLAYS
 var _speed := 1.0
+var _auto_delete_after_export := false
 var _items: Dictionary = {}
 var _stats_visible := true
 
@@ -67,6 +69,8 @@ var _stats_btn: Button
 
 var _settings_layer: CanvasLayer
 var _settings_spin: SpinBox
+var _settings_auto_delete: CheckButton
+var _delete_all_dialog: ConfirmationDialog
 
 var _stats_layer: CanvasLayer
 var _stats_root: Control
@@ -244,6 +248,7 @@ func _physics_process(_delta: float) -> void:
 func _load_config() -> void:
 	_max_replays = DEFAULT_MAX_REPLAYS
 	_speed = 1.0
+	_auto_delete_after_export = false
 	_items = {}
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
@@ -256,6 +261,7 @@ func _load_config() -> void:
 		return
 	_max_replays = clampi(int(parsed.get("max_replays", DEFAULT_MAX_REPLAYS)), 1, MAX_LIMIT)
 	_speed = _normalize_speed(float(parsed.get("speed", 1.0)))
+	_auto_delete_after_export = bool(parsed.get(AUTO_DELETE_CONFIG_KEY, false))
 	var items = parsed.get("items", {})
 	var dirty := false
 	if items is Dictionary:
@@ -280,6 +286,7 @@ func _save_config() -> void:
 	var data := {
 		"max_replays": _max_replays,
 		"speed": _speed,
+		"auto_delete_after_export": _auto_delete_after_export,
 		"items": _items,
 	}
 	var file := FileAccess.open(CONFIG_PATH, FileAccess.WRITE)
@@ -1096,63 +1103,374 @@ func _on_export_pressed() -> void:
 
 
 func _export_selected(path: String) -> void:
-	var paths: Array = [path]
-	var title_path := path + ".title"
-	if FileAccess.file_exists(title_path):
-		paths.append(title_path)
-	var skills_path := path + ".skills.json"
-	if FileAccess.file_exists(skills_path):
-		paths.append(skills_path)
-	_export_paths(paths)
+	_export_replay_units([path])
 
 
 func _export_all_replays() -> void:
-	var dir_path := _replay_dir()
-	var paths: Array = []
-	var dir := DirAccess.open(dir_path)
-	if dir == null:
-		_show_message("没有可导出的回放", Color(0.55, 0.2, 0.2))
-		return
-	for file_name in dir.get_files():
-		if not file_name.begins_with("replay_"):
-			continue
-		if file_name.ends_with(".bin") or file_name.ends_with(".bin.title") or file_name.ends_with(".bin.skills.json"):
-			paths.append(dir_path.path_join(file_name))
-	paths.sort()
-	if paths.is_empty():
+	var units := _list_saved_replay_paths()
+	if units.is_empty():
 		_show_message("没有可导出的回放，请先开启录制并打一局", Color(0.55, 0.2, 0.2))
 		return
-	_export_paths(paths)
+	_export_replay_units(units)
 
 
-func _export_paths(paths: Array) -> void:
-	if paths.is_empty():
+func _list_saved_replay_paths() -> Array:
+	var dir_path := _replay_dir()
+	var out: Array = []
+	var dir := DirAccess.open(dir_path)
+	if dir == null:
+		return out
+	for file_name in dir.get_files():
+		if file_name.begins_with("replay_") and file_name.ends_with(".bin"):
+			out.append(dir_path.path_join(file_name))
+	out.sort()
+	return out
+
+
+func _associated_replay_files(path: String) -> Array:
+	var files: Array = [path]
+	var title_path := path + ".title"
+	if FileAccess.file_exists(title_path):
+		files.append(title_path)
+	var skills_path := path + ".skills.json"
+	if FileAccess.file_exists(skills_path):
+		files.append(skills_path)
+	return files
+
+
+## 导出以“局”为单位：每局必须把 .bin 及存在的 .title/.skills.json 全部复制并校验成功。
+## 提示按“局数 + 文件类型”计数，不再把 sidecar/title 混称为回放。
+func _export_replay_units(units: Array) -> Dictionary:
+	var result := {
+		"replays_ok": 0, "replays_failed": 0, "files_ok": 0, "files_failed": 0,
+		"bins": 0, "skills": 0, "titles": 0, "exported_units": [],
+		"message": "", "dest_dir": "",
+	}
+	if units.is_empty():
 		_show_message("没有可导出的回放", Color(0.55, 0.2, 0.2))
-		return
+		return result
 	var dest_dir := _destination_dir()
 	if dest_dir.is_empty():
 		_show_message("找不到可写入的导出目录", Color(0.55, 0.2, 0.2))
-		return
+		return result
 	var mk_err := DirAccess.make_dir_recursive_absolute(dest_dir)
 	if mk_err != OK and not DirAccess.dir_exists_absolute(dest_dir):
 		_show_message("无法创建导出目录：" + dest_dir, Color(0.55, 0.2, 0.2))
+		return result
+	result["dest_dir"] = dest_dir
+	var replays_ok := 0
+	var replays_failed := 0
+	var files_ok := 0
+	var files_failed := 0
+	var bins := 0
+	var skills := 0
+	var titles := 0
+	var exported_units: Array = []
+	var failed_any := false
+	for unit in units:
+		var unit_path := str(unit)
+		if not FileAccess.file_exists(unit_path):
+			replays_failed += 1
+			files_failed += 1
+			failed_any = true
+			continue
+		var unit_ok := true
+		for src_file in _associated_replay_files(unit_path):
+			var src_path := str(src_file)
+			var dst_path := dest_dir.path_join(src_path.get_file())
+			if _copy_file(src_path, dst_path):
+				files_ok += 1
+				if src_path.ends_with(".skills.json"):
+					skills += 1
+				elif src_path.ends_with(".title"):
+					titles += 1
+				else:
+					bins += 1
+			else:
+				files_failed += 1
+				unit_ok = false
+				failed_any = true
+				print(TAG, " 导出失败：", src_path)
+		if unit_ok:
+			replays_ok += 1
+			exported_units.append(unit_path)
+		else:
+			replays_failed += 1
+	result["replays_ok"] = replays_ok
+	result["replays_failed"] = replays_failed
+	result["files_ok"] = files_ok
+	result["files_failed"] = files_failed
+	result["bins"] = bins
+	result["skills"] = skills
+	result["titles"] = titles
+	result["exported_units"] = exported_units
+	if replays_ok == 0:
+		var fail_text := "导出失败：没有回放被完整写出，本地回放未删除。\n目录：" + dest_dir
+		_show_message(fail_text, Color(0.55, 0.2, 0.2))
+		result["message"] = fail_text
+		print(TAG, " ", fail_text.replace("\n", " | "))
+		return result
+	var parts: Array[String] = []
+	if bins > 0:
+		parts.append("%d 个 .bin" % bins)
+	if skills > 0:
+		parts.append("%d 个 .skills.json" % skills)
+	if titles > 0:
+		parts.append("%d 个 .title" % titles)
+	if parts.is_empty():
+		parts.append("0 个文件")
+	var text := ""
+	if not failed_any:
+		text = "已导出 %d 局回放（共 %d 个文件：%s）\n%s" % [replays_ok, files_ok, "、".join(parts), dest_dir]
+	else:
+		text = "已导出 %d 局回放（已复制 %d 个文件：%s）；另有 %d 局未完整导出、%d 个文件失败\n%s" % [replays_ok, files_ok, "、".join(parts), replays_failed, files_failed, dest_dir]
+	if _auto_delete_after_export:
+		if failed_any:
+			text += "\n导出存在失败，已保留全部本地回放（未自动删除）。"
+			print(TAG, " 导出部分失败，自动删除已取消：kept_all=true failed_units=", replays_failed, " failed_files=", files_failed)
+		else:
+			text += "\n" + _auto_delete_exported(exported_units)
+	result["message"] = text
+	print(TAG, " 导出完成：replays_ok=", replays_ok, " replays_failed=", replays_failed, " files_ok=", files_ok, " files_failed=", files_failed, " bins=", bins, " skills=", skills, " titles=", titles, " auto_delete=", _auto_delete_after_export)
+	_show_message(text, Color(0.8, 0.55, 0.2) if failed_any else Color(0.23, 0.35, 0.44))
+	print(TAG, " 导出提示：", text.replace("\n", " | "))
+	return result
+
+
+func _is_safe_replay_path(path: String) -> bool:
+	if path.is_empty():
+		return false
+	var norm := path.simplify_path()
+	var dir_norm := _replay_dir().simplify_path().trim_suffix("/")
+	var parent_norm := norm.get_base_dir().trim_suffix("/")
+	if parent_norm != dir_norm:
+		return false
+	var file_name := norm.get_file()
+	return file_name.begins_with("replay_") and file_name.ends_with(".bin")
+
+
+func _is_replay_playing_path(path: String) -> bool:
+	if not is_instance_valid(ReplayPlayer):
+		return false
+	var active_path := str(ReplayPlayer.get("path"))
+	if active_path.is_empty():
+		return false
+	var active := bool(ReplayPlayer.get("is_playing")) or bool(ReplayPlayer.get("ended"))
+	return active and active_path.simplify_path() == path.simplify_path()
+
+
+func _is_replay_protected(path: String) -> bool:
+	var item := _get_item(path)
+	return bool(item.get("locked", false)) or bool(item.get("favorite", false))
+
+
+## 删除一局：先删 sidecar/title，最后删 .bin；任何一步失败则保留 .bin 并报告失败。
+## 返回 ok=true 才表示该局所有存在的关联文件都删干净，调用方才从配置/列表移除。
+func _delete_replay_unit(path: String) -> Dictionary:
+	var result := {"ok": false, "removed": 0, "bytes": 0, "failed": []}
+	if not _is_safe_replay_path(path) or not FileAccess.file_exists(path):
+		return result
+	var related: Array = [path + ".skills.json", path + ".title", path]
+	var failed: Array = []
+	var removed := 0
+	var bytes := 0
+	var all_ok := true
+	for item in related:
+		var full_path := str(item)
+		if not FileAccess.file_exists(full_path):
+			continue
+		var read_file := FileAccess.open(full_path, FileAccess.READ)
+		var file_size := read_file.get_length() if read_file != null else 0
+		if read_file != null:
+			read_file.close()
+		if DirAccess.remove_absolute(full_path) == OK:
+			removed += 1
+			bytes += file_size
+		else:
+			all_ok = false
+			failed.append(full_path.get_file())
+			print(TAG, " 删除失败：", full_path)
+			break
+	result["ok"] = all_ok and not FileAccess.file_exists(path)
+	result["removed"] = removed
+	result["bytes"] = bytes
+	result["failed"] = failed
+	return result
+
+
+func _auto_delete_exported(exported_units: Array) -> String:
+	var deleted := 0
+	var protected_count := 0
+	var active_count := 0
+	var failed_count := 0
+	var freed_bytes := 0
+	var config_dirty := false
+	for src in exported_units:
+		var path := str(src)
+		if not _is_safe_replay_path(path):
+			failed_count += 1
+			continue
+		if _is_replay_playing_path(path):
+			active_count += 1
+			continue
+		if _is_replay_protected(path):
+			protected_count += 1
+			continue
+		var res := _delete_replay_unit(path)
+		if bool(res.get("ok", false)):
+			deleted += 1
+			freed_bytes += int(res.get("bytes", 0))
+			_items.erase(path.get_file())
+			config_dirty = true
+		else:
+			failed_count += 1
+	if config_dirty:
+		_save_config()
+	_refresh_replay_list()
+	var kept := protected_count + active_count + failed_count
+	var text := "导出后自动删除：已删除 %d 局未锁定本地回放（释放 %s）" % [deleted, str(ReplayRecorder.format_size(freed_bytes))]
+	var reasons: Array[String] = []
+	if protected_count > 0:
+		reasons.append("锁定/收藏 %d 局" % protected_count)
+	if active_count > 0:
+		reasons.append("正在播放 %d 局" % active_count)
+	if failed_count > 0:
+		reasons.append("删除失败 %d 局" % failed_count)
+	if kept > 0:
+		text += "；保留 %d 局（%s）" % [kept, "、".join(reasons)]
+	print(TAG, " 自动删除：deleted=", deleted, " kept_protected=", protected_count, " kept_active=", active_count, " failed=", failed_count, " freed_bytes=", freed_bytes)
+	return text
+
+
+func _refresh_replay_list() -> void:
+	_selected_path = ""
+	_list_poll_next_ms = 0
+	if not is_instance_valid(_list_panel):
 		return
-	var count := 0
+	_clear_list_selection()
+	if _list_panel.has_method("_refresh"):
+		_list_panel.call("_refresh")
+	_apply_favorites_filter()
+
+
+func _collect_delete_unlocked_plan() -> Dictionary:
+	var to_delete: Array = []
+	var protected_paths: Array = []
+	var active_paths: Array = []
+	for path in _list_saved_replay_paths():
+		var replay_path := str(path)
+		if _is_replay_playing_path(replay_path):
+			active_paths.append(replay_path)
+		elif _is_replay_protected(replay_path):
+			protected_paths.append(replay_path)
+		else:
+			to_delete.append(replay_path)
+	return {"to_delete": to_delete, "protected": protected_paths, "active": active_paths}
+
+
+func _replay_units_size(paths: Array) -> int:
+	var total := 0
+	for path in paths:
+		for f in _associated_replay_files(str(path)):
+			var file := FileAccess.open(str(f), FileAccess.READ)
+			if file != null:
+				total += file.get_length()
+				file.close()
+	return total
+
+
+func _close_delete_all_dialog() -> void:
+	if is_instance_valid(_delete_all_dialog):
+		_delete_all_dialog.queue_free()
+	_delete_all_dialog = null
+
+
+## 设置里的“删除全部未锁定回放”：先算清单，再弹二次确认；取消不删。
+func _on_delete_unlocked_pressed() -> void:
+	var plan := _collect_delete_unlocked_plan()
+	var to_delete: Array = plan["to_delete"]
+	var protected_paths: Array = plan["protected"]
+	var active_paths: Array = plan["active"]
+	if to_delete.is_empty():
+		var none_text := "没有可删除的未锁定回放"
+		if not protected_paths.is_empty():
+			none_text += "（锁定/收藏 %d 局受保护）" % protected_paths.size()
+		if not active_paths.is_empty():
+			none_text += "（正在播放 %d 局保留）" % active_paths.size()
+		_show_message(none_text, Color(0.23, 0.35, 0.44))
+		return
+	_close_delete_all_dialog()
+	_close_settings()
+	var size_text := str(ReplayRecorder.format_size(_replay_units_size(to_delete)))
+	var detail := "将删除 %d 局未锁定回放（约 %s），并清理对应的 .skills.json / .title。\n锁定/收藏的回放不会删除" % [to_delete.size(), size_text]
+	if not active_paths.is_empty():
+		detail += "；正在播放的 %d 局也会保留" % active_paths.size()
+	detail += "。\n此操作不可恢复；已导出到其他文件夹的副本不受影响。"
+	var dialog := ConfirmationDialog.new()
+	dialog.name = "BR_DeleteAllDialog"
+	dialog.title = "删除全部未锁定回放"
+	dialog.dialog_text = detail
+	dialog.ok_button_text = "确认删除"
+	dialog.cancel_button_text = "取消"
+	dialog.confirmed.connect(_on_delete_unlocked_confirmed)
+	dialog.canceled.connect(_on_delete_unlocked_canceled)
+	get_tree().root.add_child(dialog)
+	_delete_all_dialog = dialog
+	dialog.popup_centered(Vector2i(560, 0))
+	print(TAG, " 清理确认：to_delete=", to_delete.size(), " protected=", protected_paths.size(), " active=", active_paths.size(), " bytes=", _replay_units_size(to_delete))
+
+
+func _on_delete_unlocked_canceled() -> void:
+	_close_delete_all_dialog()
+	_show_message("已取消删除，没有删除任何回放", Color(0.23, 0.35, 0.44))
+	print(TAG, " 清理取消：未删除任何文件")
+
+
+func _on_delete_unlocked_confirmed() -> void:
+	_close_delete_all_dialog()
+	_delete_all_unlocked_replays()
+
+
+func _delete_all_unlocked_replays() -> Dictionary:
+	var plan := _collect_delete_unlocked_plan()
+	var to_delete: Array = plan["to_delete"]
+	var protected_paths: Array = plan["protected"]
+	var active_paths: Array = plan["active"]
+	var deleted := 0
 	var failed := 0
-	for src in paths:
-		var src_path := str(src)
-		var dst_path := dest_dir.path_join(src_path.get_file())
-		if _copy_file(src_path, dst_path):
-			count += 1
+	var freed_bytes := 0
+	var config_dirty := false
+	for path in to_delete:
+		var replay_path := str(path)
+		var res := _delete_replay_unit(replay_path)
+		if bool(res.get("ok", false)):
+			deleted += 1
+			freed_bytes += int(res.get("bytes", 0))
+			_items.erase(replay_path.get_file())
+			config_dirty = true
 		else:
 			failed += 1
-	if count == 0:
-		_show_message("文件复制失败，目录：" + dest_dir, Color(0.55, 0.2, 0.2))
-		return
-	var text := "已导出 %d 个回放文件\n%s" % [count, dest_dir]
-	if failed > 0:
-		text += "\n有 %d 个文件复制失败" % failed
-	_show_message(text, Color(0.23, 0.35, 0.44))
+	if config_dirty:
+		_save_config()
+	_refresh_replay_list()
+	var text := ""
+	if failed == 0:
+		text = "已删除 %d 局未锁定回放（释放 %s）" % [deleted, str(ReplayRecorder.format_size(freed_bytes))]
+	else:
+		text = "已删除 %d 局未锁定回放（释放 %s）；另有 %d 局删除失败，仍保留在列表中" % [deleted, str(ReplayRecorder.format_size(freed_bytes)), failed]
+	var kept: Array[String] = []
+	if not protected_paths.is_empty():
+		kept.append("锁定/收藏 %d 局已保留" % protected_paths.size())
+	if not active_paths.is_empty():
+		kept.append("正在播放 %d 局已保留" % active_paths.size())
+	if not kept.is_empty():
+		text += "（%s）" % "；".join(kept)
+	if deleted == 0 and failed == 0:
+		text = "没有可删除的未锁定回放"
+	print(TAG, " 清理完成：deleted=", deleted, " failed=", failed, " kept_protected=", protected_paths.size(), " kept_active=", active_paths.size(), " freed_bytes=", freed_bytes)
+	_show_message(text, Color(0.55, 0.2, 0.2) if failed > 0 else Color(0.23, 0.35, 0.44))
+	print(TAG, " 清理提示：", text)
+	return {"deleted": deleted, "failed": failed, "freed_bytes": freed_bytes, "kept_protected": protected_paths.size(), "kept_active": active_paths.size(), "message": text}
 
 
 func _destination_dir() -> String:
@@ -1171,6 +1489,8 @@ func _destination_dir() -> String:
 
 
 func _copy_file(src: String, dst: String) -> bool:
+	if src.simplify_path() == dst.simplify_path():
+		return false
 	var src_file := FileAccess.open(src, FileAccess.READ)
 	if src_file == null:
 		return false
@@ -1190,9 +1510,21 @@ func _copy_file(src: String, dst: String) -> bool:
 	var ok := written == total
 	src_file.close()
 	dst_file.close()
-	if not ok and FileAccess.file_exists(dst):
-		DirAccess.remove_absolute(dst)
-	return ok
+	if not ok:
+		if FileAccess.file_exists(dst):
+			DirAccess.remove_absolute(dst)
+		return false
+	# 复制完成后按 SHA-256 校验目的文件；校验失败视为导出失败，调用方不会删本地回放。
+	var src_hash := FileAccess.get_sha256(src)
+	var dst_hash := FileAccess.get_sha256(dst)
+	if src_hash.is_empty() or dst_hash.is_empty() or src_hash != dst_hash:
+		print(TAG, " 复制校验失败：", src, " -> ", dst)
+		if FileAccess.file_exists(dst):
+			DirAccess.remove_absolute(dst)
+		return false
+	if not FileAccess.file_exists(dst):
+		return false
+	return true
 
 
 func _show_message(text: String, color: Color) -> void:
@@ -1285,6 +1617,41 @@ func _open_settings_ui() -> void:
 	hint.add_theme_color_override("font_color", Color(0.72, 0.76, 0.84))
 	vbox.add_child(hint)
 
+	var auto_del_check := CheckButton.new()
+	auto_del_check.name = "BR_AutoDeleteCheck"
+	auto_del_check.text = "导出成功后，自动删除本地未锁定的回放"
+	auto_del_check.button_pressed = _auto_delete_after_export
+	auto_del_check.add_theme_font_size_override("font_size", 17)
+	auto_del_check.tooltip_text = "默认关闭。只有本次导出的每个文件都复制并校验成功，才删除对应的未锁定本地回放。"
+	vbox.add_child(auto_del_check)
+	_settings_auto_delete = auto_del_check
+
+	var auto_hint := Label.new()
+	auto_hint.text = "默认关闭。开启后：仅删除本次完整导出成功的未锁定回放及其\n.skills.json/.title；锁定/收藏、正在播放、导出失败时不删。"
+	auto_hint.add_theme_font_size_override("font_size", 14)
+	auto_hint.add_theme_color_override("font_color", Color(0.72, 0.76, 0.84))
+	vbox.add_child(auto_hint)
+
+	var sep := HSeparator.new()
+	vbox.add_child(sep)
+	var clean_title := Label.new()
+	clean_title.text = "清理本地回放"
+	clean_title.add_theme_font_size_override("font_size", 18)
+	vbox.add_child(clean_title)
+	var clean_hint := Label.new()
+	clean_hint.text = "一键删除全部未锁定、未收藏的回放，并清理对应 .skills.json/.title。\n锁定/收藏与正在播放的回放会保留；已导出的副本不受影响。"
+	clean_hint.add_theme_font_size_override("font_size", 13)
+	clean_hint.add_theme_color_override("font_color", Color(0.72, 0.76, 0.84))
+	vbox.add_child(clean_hint)
+	var clean_row := HBoxContainer.new()
+	clean_row.alignment = BoxContainer.ALIGNMENT_BEGIN
+	vbox.add_child(clean_row)
+	var clean_btn := _make_button("删除全部未锁定回放…", 230, _on_delete_unlocked_pressed)
+	clean_btn.name = "BR_CleanupButton"
+	clean_btn.custom_minimum_size = Vector2(230, 40)
+	clean_btn.add_theme_color_override("font_color", Color(1.0, 0.68, 0.62))
+	clean_row.add_child(clean_btn)
+
 	var buttons := HBoxContainer.new()
 	buttons.alignment = BoxContainer.ALIGNMENT_END
 	buttons.add_theme_constant_override("separation", 12)
@@ -1302,6 +1669,8 @@ func _on_settings_save() -> void:
 	if is_instance_valid(_settings_spin):
 		value = clampi(int(_settings_spin.value), 1, MAX_LIMIT)
 	_max_replays = value
+	if is_instance_valid(_settings_auto_delete):
+		_auto_delete_after_export = bool(_settings_auto_delete.button_pressed)
 	_save_config()
 	if _recorder_swapped:
 		var rec = get_node_or_null("/root/ReplayRecorder")
@@ -1310,7 +1679,7 @@ func _on_settings_save() -> void:
 	if is_instance_valid(_list_panel) and _list_panel.has_method("_refresh"):
 		_list_panel.call("_refresh")
 	_close_settings()
-	_show_message("回放保存上限已设为 %d" % _max_replays, Color(0.23, 0.35, 0.44))
+	_show_message("设置已保存：上限 %d 局；导出后自动删除：%s" % [_max_replays, "已开启" if _auto_delete_after_export else "已关闭"], Color(0.23, 0.35, 0.44))
 
 
 func _close_settings() -> void:
@@ -1318,6 +1687,7 @@ func _close_settings() -> void:
 		_settings_layer.queue_free()
 	_settings_layer = null
 	_settings_spin = null
+	_settings_auto_delete = null
 
 
 # ============================ 回放进度条界面 ============================

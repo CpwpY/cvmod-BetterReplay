@@ -31,6 +31,9 @@ var _last_serve_jump := {}
 var _serve_active := false
 var _pending_after: Array = []
 var _stop_frames := 0
+var _raw_actions: Array = []
+var _raw_results: Array = []
+var _raw_seen: Dictionary = {}
 
 
 func _physics_process(_delta: float) -> void:
@@ -80,6 +83,7 @@ func _start_session() -> void:
 	_stop_frames = 0
 	_start_frame = Engine.get_physics_frames()
 	_connect_world()
+	_connect_network()
 	print(TAG, " session start f=", _start_frame)
 
 
@@ -111,6 +115,138 @@ func _connect_callable(sig: Signal, callable: Callable) -> void:
 	if not sig.is_connected(callable):
 		sig.connect(callable)
 		_connections.append([sig, callable])
+
+
+## 0.4.0：网络原始动作旁路。Player 动作 signal 只在权威端/部分本地输入链路上发；
+## 客机本人攻击/垫球通常在本地被抑制、权威广播也不一定回到本人。
+## 这里只读观察收发 unitInfo 里的原始 atk/dig/perfectBlock 字段，不改包、不发包。
+func _connect_network() -> void:
+	if not is_instance_valid(ServerProcessor):
+		return
+	_connect_callable(ServerProcessor.send_reliable_data, _on_net_send)
+	_connect_callable(ServerProcessor.send_unreliable_data, _on_net_send)
+	_connect_callable(ServerProcessor.message_receive, _on_net_receive)
+
+
+func _on_net_send(_type: String, data: Variant) -> void:
+	_tap_unit_info(data, "out")
+
+
+func _on_net_receive(data: Variant) -> void:
+	_tap_unit_info(data, "in")
+
+
+func _slot_name(team_id: int, idx: int) -> String:
+	for p in _all_players():
+		if p.team != null and int(p.team.id) == team_id and int(p.index) == idx:
+			var shown := str(p.get("name_text")).strip_edges()
+			if not shown.is_empty():
+				return shown
+			return str(p.get("player_name"))
+	return ""
+
+
+func _raw_seen_key(frame: int, tid: int, idx: int, kind: String, value: Variant) -> String:
+	return "%d|%d:%d|%s|%s" % [frame, tid, idx, kind, JSON.stringify(value)]
+
+
+func _raw_clean(value: Variant) -> Variant:
+	if value is Vector2:
+		var v: Vector2 = value
+		return [_r(v.x), _r(v.y)]
+	if value is Dictionary:
+		var out := {}
+		for k in value:
+			out[str(k)] = _raw_clean(value[k])
+		return out
+	if value is Array:
+		var arr: Array = []
+		for x in value:
+			arr.append(_raw_clean(x))
+		return arr
+	return value
+
+
+func _tap_unit_info(data: Variant, direction: String) -> void:
+	if not _active or not (data is Dictionary):
+		return
+	if str(data.get("type", "")) != "unitInfo":
+		return
+	var obj = data.get("data", null)
+	if not (obj is Dictionary):
+		return
+	var team = obj.get("team", null)
+	if not (team is Dictionary):
+		return
+	var frame := int(Engine.get_physics_frames())
+	for tid in team:
+		var members = team[tid]
+		if not (members is Dictionary):
+			continue
+		var team_id := int(tid)
+		for idx in members:
+			var info = members[idx]
+			if not (info is Dictionary):
+				continue
+			var slot_idx := int(idx)
+			var shown := str(info.get("name", "")) if info.has("name") else _slot_name(team_id, slot_idx)
+			for kind in ["atk", "dig"]:
+				if not info.has(kind):
+					continue
+				var raw = info[kind]
+				var seen_key := _raw_seen_key(frame, team_id, slot_idx, kind, raw)
+				if _raw_seen.has(seen_key):
+					continue
+				_raw_seen[seen_key] = true
+				var clean = _raw_clean(raw.duplicate(true) if raw is Dictionary else raw)
+				var entry := {
+					"f": frame, "dir": direction, "team": team_id, "idx": slot_idx,
+					"name": shown, "kind": kind, "raw": clean,
+				}
+				if raw is Dictionary:
+					entry["type_present"] = raw.has("type")
+					entry["angle_present"] = raw.has("angle")
+					if raw.has("type"):
+						entry["raw_type"] = int(raw["type"])
+					if raw.has("angle"):
+						var ang = _raw_clean(raw["angle"])
+						entry["raw_angle"] = ang.duplicate(true) if ang is Array else ang
+					if raw.has("isCancel"):
+						entry["raw_is_cancel"] = bool(raw["isCancel"])
+					if raw.has("len"):
+						entry["raw_len"] = float(raw["len"])
+					if not raw.has("type") and raw.has("angle"):
+						entry["type_unavailable"] = true
+						entry["type_unavailable_reason"] = "angle_only_payload"
+						entry["custom_angle_only"] = true
+						entry["type_label"] = "CustomAngle"
+						entry["label_basis"] = "derived_from_angle_only_payload_not_original_type"
+						if kind == "dig":
+							entry["authority_normalized_type"] = 0
+							entry["authority_normalized_cancel"] = false
+					elif raw.has("type"):
+						entry["type_label"] = _atk_name(int(raw["type"])) if kind == "atk" else _dig_name(int(raw["type"]))
+						entry["label_basis"] = "raw_type"
+				_raw_actions.append(entry)
+			if info.has("perfectBlock"):
+				var pb_val := int(info["perfectBlock"])
+				var pb_key := _raw_seen_key(frame, team_id, slot_idx, "perfectBlock", pb_val)
+				if not _raw_seen.has(pb_key):
+					_raw_seen[pb_key] = true
+					_raw_results.append({
+						"f": frame, "dir": direction, "team": team_id, "idx": slot_idx,
+						"name": shown, "kind": "perfectBlock", "value": pb_val,
+						"success": pb_val > 0,
+					})
+			if info.has("perfectBlockRequest"):
+				var req_val := bool(info["perfectBlockRequest"])
+				var req_key := _raw_seen_key(frame, team_id, slot_idx, "perfectBlockRequest", req_val)
+				if not _raw_seen.has(req_key):
+					_raw_seen[req_key] = true
+					_raw_results.append({
+						"f": frame, "dir": direction, "team": team_id, "idx": slot_idx,
+						"name": shown, "kind": "perfectBlockRequest", "value": req_val,
+					})
 
 
 func _connect_player(p) -> void:
@@ -395,10 +531,21 @@ func _on_player_atk(type, is_custom, angle, length, p) -> void:
 	var contact_above := -contact_y - web_h
 	var slope: float = contact_above / abs(contact_x) if (contact_above > 0.0 and abs(contact_x) > 1.0) else 0.0
 	var below_net := contact_above <= 0.0
+	var atk_raw_type := int(type)
+	var atk_ang_mag := (angle as Vector2).length() if angle is Vector2 else 0.0
+	var atk_custom_angle := bool(is_custom) or atk_ang_mag > 0.001
+	var atk_type_known := atk_raw_type > 0
 	var extra := {
-		"type": int(type),
-		"type_name": _atk_name(int(type)),
+		"type": atk_raw_type,
+		"type_name": _atk_name(atk_raw_type),
 		"custom": 1 if bool(is_custom) else 0,
+		# 0.4.0 仅补充数据质量标注，不改原始 type：type=0 且角度定向是游戏
+		# 出站包只发 angle 造成；原始按键 Normal/Kill 未传到权威/回放，不能伪造。
+		"type_known": atk_type_known,
+		"type_status": "raw" if atk_type_known else ("custom_angle_type_dropped" if atk_custom_angle else "unspecified"),
+		"custom_angle_only": atk_custom_angle and not atk_type_known,
+		"type_label": _atk_name(atk_raw_type) if atk_type_known else ("CustomAngle" if atk_custom_angle else "Unspecified"),
+		"type_label_basis": "raw_type" if atk_type_known else "derived_from_signal_custom_flag_or_angle",
 		"angle": [_r(angle.x), _r(angle.y)],
 		"length": _r(length),
 		"parry_input": 1 if parry else 0,
@@ -451,6 +598,11 @@ func _on_player_atk(type, is_custom, angle, length, p) -> void:
 func _on_player_dig(type, is_cancel, angle, length, p) -> void:
 	var frame := Engine.get_physics_frames()
 	var team_id := int(p.team.id) if p.team != null else 0
+	var dig_raw_type := int(type)
+	var dig_ang_mag := (angle as Vector2).length() if angle is Vector2 else 0.0
+	var dig_custom_angle := dig_ang_mag > 0.001
+	var dig_type_known := not (dig_raw_type == 0 and dig_custom_angle)
+	var dig_shown_name := "CustomAngle" if not dig_type_known else _dig_name(dig_raw_type)
 	var prev_touch := _touch_prev_n(frame, 1)
 	var source_kind := str(prev_touch.get("kind", ""))
 	var dig_context := "unknown"
@@ -461,8 +613,15 @@ func _on_player_dig(type, is_cancel, angle, length, p) -> void:
 	elif source_kind in ["dig", "passive", "atk_first", "other", "block"]:
 		dig_context = "second"
 	var extra := {
-		"dig_type": int(type),
-		"dig_name": _dig_name(int(type)),
+		"dig_type": dig_raw_type,
+		"dig_name": dig_shown_name,
+		# 角度定向 dig 的出站包只有 angle/len；权威按 type=0,isCancel=false 执行，
+		# 原始 DigType 丢失，标为 CustomAngle 而不是误标 Defend 或硬猜。
+		"dig_type_known": dig_type_known,
+		"dig_type_status": "raw" if dig_type_known else "custom_angle_type_dropped",
+		"custom_angle_only": dig_custom_angle and not dig_type_known,
+		"dig_label": dig_shown_name,
+		"dig_label_basis": "raw_type" if dig_type_known else "derived_from_signal_angle",
 		"cancel": 1 if bool(is_cancel) else 0,
 		"angle": [_r(angle.x), _r(angle.y)],
 		"length": _r(length),
@@ -725,12 +884,18 @@ func finalize(replay_path: String) -> void:
 			"end_frame": Engine.get_physics_frames(),
 			"players": _players_meta,
 			"events": _events,
+			# 0.4.0 additive（不改 v/schema 与既有 events 语义）：
+			# raw_actions = 实际收发 unitInfo 里的 atk/dig 原始字段（含空挥/动作尝试）；
+			# raw_results = perfectBlock/perfectBlockRequest 原始事件字段。
+			"probe_features": ["raw_actions_v1", "type_loss_annotation_v1"],
+			"raw_actions": _raw_actions,
+			"raw_results": _raw_results,
 		}
 		var f := FileAccess.open(out_path, FileAccess.WRITE)
 		if f != null:
 			f.store_string(JSON.stringify(doc))
 			f.close()
-			print(TAG, " saved ", out_path, " events=", _events.size())
+			print(TAG, " saved ", out_path, " events=", _events.size(), " raw_actions=", _raw_actions.size(), " raw_results=", _raw_results.size())
 		else:
 			push_warning(TAG + " 写入失败: " + out_path)
 	_active = false
@@ -740,6 +905,9 @@ func finalize(replay_path: String) -> void:
 	_pending_after.clear()
 	_touch_history.clear()
 	_last_block = {}
+	_raw_actions.clear()
+	_raw_results.clear()
+	_raw_seen.clear()
 
 
 func _exit_tree() -> void:

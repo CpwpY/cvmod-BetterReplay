@@ -2,6 +2,29 @@
 
 给《赛博排球》的回放系统加料：自动录制、导入/导出、回放锁定/收藏、只看收藏、保存数量上限、播放倍速、回放技术统计；训练时录下的回放会自动标注“训练录像”。作者：CPY。适配版本：0.70 及以上（0.70.3/0.70.4/0.71 见 0.2.5）。
 
+## 0.4.0 数据完整性修复（2026-12-23）：主机补录客机 dig / 客机不确定自录标记 / 侧车真实动作流
+
+### 先说结论：能修的、修不了的、旧文件会怎样
+
+- **旧录像不能魔法修复**：旧 `.bin` 里缺失的 dig 动作/typed 攻击类型本身没有写入；0.4.0 不改旧文件、不伪造历史。旧场可继续用作已记录的落点、节奏、拍数等数据；缺 dig 的玩家一触保持“不可评”，整场 `type=0` 的攻球类型不再硬叫“Unknown”，下游可按“角度定向/CustomAngle”单独标记或排除，不纳入 Normal/Kill 比例。新录制才享受下面的修复与侧车字段。
+- **0.72.10 实测 15 场有效回放审计（只读）**：
+  - **缺 dig**：55 个真人-场次里 45 个有 dig 动作，10 个为 0 动作/不可信；这 10 个在分类里都有 22–156 次真实 dig 触球被记成 `handling=unknown`（合计 530 次触球），是动作记录缺失而不是没防球。旧 9 场（0.69.4/0.70/0.70.6/0.71/0.72.6）的 0 动作都是录制者本人（CPY 或逃亡）的旧版自录缺陷，其他队友/对手有 dig；第 10 个是 0.72.10 的 `20261222_144633`（铁鸭小 0 动作、22 次 dig 触球未被归属；录制端 mod 版本未写入 meta，来源 QQ，不能由文件判定是神还是铁鸭小录制，也不能断言是 0.2.9 失效）。其余 5 场 0.72.10 新录（205057/231424/234118/004535/012308）的 19 个真人-场次全部有 dig。旧场没有侧车也无从补回；旧文件仍缺的保持隔离。
+  - **攻球 Unknown**：全部 4,096 次实际攻球触球中 741 次 Unknown（18.1%），其中 **659 次（88.9%）是原始包只带角度、类型被游戏丢成 0/Null**；另 82 次全部来自最早的 0.69.4/0.70 两场（附近没录到可匹配 atk 动作，旧版动作字段少）。0.70.6 起所有 Unknown 都是角度包 `type=0`；HMM、lele、一只路过的三三以及部分 CPY/零羽/华阳等在场次里整场或部分触球全 Null。原始 `.bin` 的 atk 仍如实保留游戏发来的 angle-only（本版不能改写成 Normal/Kill）；新增侧车把它明确标为推导标签 **CustomAngle**，不伪装原始类型。
+  - **完美拦网字段**：0.72.6+ 8 场有 `perfectBlock` 事件字段，本批原始成功/失败字段更新 177/877 次。该字段是**事件型/稀疏**：只在结果或请求的包出现，某槽没有字段=该时段没有结果事件，不等于 0 次或全部失败；0.71 及以前的 7 场没有该字段是版本能力，不是丢字段，不推断、不补零。新 6 场 v0.72.10 的玩家库 `perfect_blocks` 成功数逐人与原始字段计数一致；更早两场 v0.72.6（232152、000812）的旧档案没有该键/是玩家库旧口径未回填（原始包里有 2 与 32 次成功），不是 mod 丢字段，也不能把缺失当 0。
+  - **旧侧车不可靠**：15 场中 6 场无 `.skills.json`；现有 9 场虽可解析为 bt_skills v2，但 `events` 主要是本地信号（defend/serve_start/touch 等），`atk` 事件 0 条、dig 仅 1 条（165427），因为客机本地攻击/垫球在游戏内被抑制、不会触发本地 `on_player_dig/atk`。其中 000812 侧车从 f=125132 才开始（回放 f=43167 起，缺头 81965 帧≈22.8 分钟）、004535 从 f=137090 才开始（缺头 136161 帧≈37.8 分钟）；其余 7 场起点对齐。旧侧车只能作局部参考，不能拿来补全旧 `.bin`。
+- **0.4.0 修复内容**：
+  1. **权威主机/房主补录客机真人被接受的 dig**：`RecorderPatch.gd` 在权威端不只监听本人，还监听所有 `state=Player` 的远端真人槽的 `on_player_dig`。该信号只在游戏实际执行了 dig 后发出（锁/冷却/位置不合法被拒时没有信号），所以只记被接受的客机 dig，不猜 0.6 秒窗口；权威本地本人仍照常。AI/空位（state≠Player）不录。主机录出的 `.bin` 现在含主机本人 + 客机被接受的 dig，可作主数据；仍**不改网络、不发包**。
+  2. **客机/非权威自录修复 + 不确定标记**：旧合成 `dig` 对角度定向包（只有 `angle,len`，无 `type/isCancel`）会因“缺 type”漏录，回显去重也可能对不上。0.4.0 按权威实际执行口径归一化为 `type:0,isCancel:false,angle:[...],len:...` 再写入，并统一去重签名。由于非权威端没有权威回执，**所有客机本人自录合成 dig（typed 和角度）都带 `brUnverified:true`**；这不是原始回放字段被改，而是本 mod 自录条目的诚实标记，游戏回放照常播放并忽略它。主机权威补录/权威本人的 dig 不带此标记。下游可优先采用权威主机录制；客机合成条目可隔离，不再把无回执的幽灵 dig 当已确认数据。
+  3. **SkillMonitor 侧车增加真实动作旁路（v2 保持向后兼容，只加字段）**：在原有 `events` 之外新增 `probe_features`、`raw_actions`、`raw_results`。`raw_actions` 直接只读观察真实收发 `unitInfo` 的 `atk`/`dig` 原始载荷（含空挥、动作尝试；带 `f/dir:"out"|"in"/team/idx/name/kind/raw`）。有 `type` 时给 `raw_type/type_label`（原始 type）；只有角度没有 type 时如实给 `type_unavailable:true, type_unavailable_reason:"angle_only_payload", type_label:"CustomAngle", label_basis:"derived..."`，绝不把推导写成原始 type。`raw_results` 记录观察到的 `perfectBlock`(1成功/-1失败)/`perfectBlockRequest` 事件、槽位和方向。既有 `events` 的语义/字段不变；客机自身 `events` 仍可能缺动作，请用 `raw_actions/raw_results`。同一动作可能同时观察到出站与回显（`dir` 不同）或仅出站；拒收的 dig 可能在原始尝试流出现但在接受事件/回放包不出现——这是“尝试”与“已执行”的区别。
+  4. **不涉及/未修**：导出/一键清理/暂停/描边逻辑保持 0.3.0/0.2.10。`0.72.10` 客机在完美拦网锁期出站、被权威静默拒绝的 dig 仍会被客机本地先合成（现带 `brUnverified:true`，见“限制”）；彻底消除需游戏权威回执/回显。训练/PvE/离线只捕获 `state=Player` 的本人（AI 不录）；导出/清理仍不会改其他副本。
+
+### 0.4.0 真实双进程 LAN 实测（实际 Steam 0.72.10，D 盘隔离 appdata）
+
+- 探针 `D:/dsh-data/player_db_work/_br_integrity_lan_probe.gd` 经 `_br_lan_harness.py` 启动真实两 `game.exe`（ENet 127.0.0.1，host=`Game.is_authority`，guest 真实入房/开局/发包；游戏原逻辑/信号/网络不变，仅用探针布置可垫球状态）：①完美拦网锁期客机发 typed dig → 主机 `on_player_dig` 不触发、主机回放**不写**；②锁过期后客机再发 typed dig → 主机接受并补录 1 条（`type:0,isCancel:false`）；③客机再发角度定向 dig `dig_rpc(0,false,Vector2(0.6,-0.2),0.8)` → 主机接受并补录 1 条归一化 `type:0,isCancel:false,angle:[…],len:0.8`；④客机本地合成 3 条均带 `brUnverified:true`。保存后的真实文件审计（`_br_integrity_lan_evidence_20261223/`、`_br_lan_saved_audit.json`）：host `.bin` 2 条 dig、0 marker、被拒那一条不在包内；guest `.bin` 3 条合成 dig、3 条 marker（含被拒的幽灵→隔离标记），主机补录/客机合成均无重复。保存的真实 host/guest 录像均能分别用游戏 `ReplayPlayer` 播放前进（`_br_play_saved_probe.out.txt`）。
+- 同真实 LAN 还实发了 `atk_rpc(Kill, Vector2(0.7,-0.2))`（出站只剩 angle）与 `atk_rpc(Normal)`：两侧 `.skills.json` 的 `raw_actions` 如实显示角度包的 `type_unavailable/type_label:"CustomAngle"` 与 typed 包的 `raw_type:1/Normal`；`raw_results` 捕捉到 `perfectBlockRequest=true` 与 `perfectBlock=1`（成功）；旧 `events` 在客机端无 atk/dig，新旁路补齐。
+- 回归：暂停/描边 36 项全过（`_br_fix_final_0.4.0.txt`），导出/自动删/一键清理 98 项全过（`_br_export_final_0.4.0.txt`），重启持久化 7 项全过、上限 12 项全过（0.4.0 最终重跑）。没有人工鼠标/触摸 UI 验收；LAN 为 1 主机+1 客机 2 真人，多客机未另起三进程实测（代码遍历全部 `Game.players` 真人槽，不依赖槽位 2:1）。
+- **限制/须游戏端修**：raw `.bin` 角度攻击的类型丢失无法在 mod 侧恢复原始 Normal/Kill（只在侧车给 CustomAngle 推导标签；要 raw 字段正确需作者游戏端修，见另交游戏端提示词）；客机无回执的幽灵 dig 只能隔离标记，主机 0.4 录制已可绕过；旧场/旧侧车不可恢复；`.skills.json` 新旁路依赖 SkillMonitor 当次会话活跃（正常从录制开头开始，LAN 实测 host/guest 侧车起点与 raw 首帧差≤2）。旧 0.3.0 文件的缺失用旧口径说明，不声称已补。
+
 ## 0.3.0 更新（2026-12-23）：导出后自动删除（默认关）+ 一键删除全部未锁定 + 导出数量说明
 
 - **先解释“上限 20，为什么看到 21 个 .bin / 提示导出 41 个文件”**：

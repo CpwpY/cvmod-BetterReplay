@@ -64,6 +64,7 @@ const BR_LOCAL_DIG_WINDOW := 8
 const BR_LOCAL_DIG_LOG_MAX := 64
 var _br_bound_players: Array = []
 var _br_local_keys: Dictionary = {}
+var _br_capture_keys: Dictionary = {}
 var _br_own_dig_log: Array = []
 var _br_inject_own := false
 var _br_ended := false
@@ -128,6 +129,21 @@ func _br_is_local_human(p) -> bool:
 	return true
 
 
+## 0.4.0：权威主机/房主还要接管远端真人球员已被判定的 on_player_dig。
+## 非权威端仍只捕获本人；权威端捕获所有 state=Player 的真人槽（离线 AI 不接）。
+func _br_is_tracked_human(p) -> bool:
+	if _br_is_local_human(p):
+		return true
+	if p == null or not is_instance_valid(p):
+		return false
+	if not _br_is_game_authority():
+		return false
+	if p.get("team") == null:
+		return false
+	var st = p.get("state")
+	return st != null and int(st) == 1
+
+
 func _br_own_key(p) -> String:
 	var team = p.get("team")
 	if team == null:
@@ -136,14 +152,16 @@ func _br_own_key(p) -> String:
 
 
 func _br_connect_local_player(p) -> bool:
-	if not _br_is_local_human(p):
+	if not _br_is_tracked_human(p):
 		return false
 	if not p.has_signal("on_player_dig"):
 		return false
 	var key := _br_own_key(p)
 	if key == "":
 		return false
-	_br_local_keys[key] = true
+	_br_capture_keys[key] = true
+	if _br_is_local_human(p):
+		_br_local_keys[key] = true
 	if _br_bound_players.has(p):
 		return true
 	var cb := Callable(self, "_br_on_local_dig").bind(p)
@@ -170,14 +188,20 @@ func _br_bind_local_players() -> void:
 		candidates.append(cur2)
 	for p in candidates:
 		_br_connect_local_player(p)
-	# 重建本人占位表：若本机玩家换队/换座位，旧 key 不能继续被当作“本人”去注入/过滤。
-	var live_keys: Dictionary = {}
+	# 重建占位表：_br_local_keys 仅本人（客机 to_host 提取用）；
+	# _br_capture_keys 是本机权威可确认的全部真人（主机自录/回显过滤用）。
+	# 换队/换座位后旧 key 不能继续被当作本人或旧队友。
+	var live_local_keys: Dictionary = {}
+	var live_capture_keys: Dictionary = {}
 	for p in _br_bound_players:
-		if p != null and is_instance_valid(p) and _br_is_local_human(p):
+		if p != null and is_instance_valid(p) and _br_is_tracked_human(p):
 			var k := _br_own_key(p)
 			if k != "":
-				live_keys[k] = true
-	_br_local_keys = live_keys
+				live_capture_keys[k] = true
+				if _br_is_local_human(p):
+					live_local_keys[k] = true
+	_br_local_keys = live_local_keys
+	_br_capture_keys = live_capture_keys
 
 
 func _br_unbind_local_players() -> void:
@@ -188,6 +212,7 @@ func _br_unbind_local_players() -> void:
 				p.on_player_dig.disconnect(cb)
 	_br_bound_players.clear()
 	_br_local_keys.clear()
+	_br_capture_keys.clear()
 	_br_own_dig_log.clear()
 
 
@@ -209,7 +234,7 @@ func _br_remember_own_dig(key: String, f: int, typ: int, cancel: bool) -> void:
 
 
 func _br_packet_has_own_dig(key: String, f: int, typ: int, cancel: bool) -> bool:
-	if not (key in _br_local_keys):
+	if not (key in _br_capture_keys):
 		return false
 	var parts := key.split(":")
 	if parts.size() != 2:
@@ -239,15 +264,29 @@ func _br_packet_has_own_dig(key: String, f: int, typ: int, cancel: bool) -> bool
 		if not (info is Dictionary) or not info.has("dig"):
 			continue
 		var dd = info["dig"]
-		if dd is Dictionary and int(dd.get("type", -1)) == typ and bool(dd.get("isCancel", false)) == cancel:
+		var tv = _br_dig_type_cancel(dd)
+		if dd is Dictionary and int(tv[0]) == typ and bool(tv[1]) == cancel:
 			return true
 	return false
+
+
+## 角度定向 dig（自定义方向）的出站包只有 angle/len，没有 type/isCancel：
+## 权威收到后按 async_dig(type=0, isCancel=false, angle, len) 执行并 emit；
+## 去重签名按同一口径归一化，避免角度 dig 的回显漏过滤或不能自录。
+func _br_dig_type_cancel(dd) -> Array:
+	if not (dd is Dictionary):
+		return [-999, false]
+	if dd.has("type"):
+		return [int(dd.get("type", -1)), bool(dd.get("isCancel", false))]
+	if dd.has("angle"):
+		return [0, bool(dd.get("isCancel", false))]
+	return [-999, bool(dd.get("isCancel", false))]
 
 
 func _br_on_local_dig(type, is_cancel, angle, length, p = null) -> void:
 	if not is_recording or _blocked_recording():
 		return
-	if p == null or not is_instance_valid(p) or not _br_is_local_human(p):
+	if p == null or not is_instance_valid(p) or not _br_is_tracked_human(p):
 		return
 	var key := _br_own_key(p)
 	if key == "":
@@ -258,18 +297,29 @@ func _br_on_local_dig(type, is_cancel, angle, length, p = null) -> void:
 	if angle is Vector2 and (angle as Vector2).length() > 0.001:
 		dig_data["angle"] = [angle.x, angle.y]
 		dig_data["len"] = float(length)
-	_br_inject_own_dig(key, dig_data)
+	# 权威端收到的是游戏已执行并 emit 的 dig；非权威本地回调没有权威确认。
+	_br_inject_own_dig(key, dig_data, _br_is_game_authority())
 
 
 ## 取本人 dig 的权威数据（已绑定本人的 key、未结束对局）：
 ## 同时服务主机 on_player_dig 回调与客机 to_host 发包提取，两个入口谁先到谁注入，后者被日志/包检查去重。
-func _br_inject_own_dig(key: String, dig_data: Dictionary) -> void:
+func _br_inject_own_dig(key: String, dig_data: Dictionary, confirmed: bool = true) -> void:
 	if not is_recording or _blocked_recording():
 		return
-	if not _br_local_keys.has(key):
+	if not _br_capture_keys.has(key):
 		return
-	var typ := int(dig_data.get("type", 0))
-	var canc := bool(dig_data.get("isCancel", false))
+	var payload: Dictionary = dig_data.duplicate(true)
+	if not payload.has("type") and payload.has("angle"):
+		payload["type"] = 0
+		if not payload.has("isCancel"):
+			payload["isCancel"] = false
+	if not payload.has("type"):
+		return
+	# 非权威端无权威回执，自录只作 provisional；标准回放字段/玩法读取不受影响。
+	if not confirmed:
+		payload["brUnverified"] = true
+	var typ := int(payload.get("type", 0))
+	var canc := bool(payload.get("isCancel", false))
 	var f := int(Engine.get_physics_frames())
 	if _br_log_recent_own_dig(key, f, typ, canc):
 		return
@@ -278,7 +328,7 @@ func _br_inject_own_dig(key: String, dig_data: Dictionary) -> void:
 	var parts := key.split(":")
 	var tid := int(parts[0])
 	var idx := int(parts[1])
-	var packet := {"type": "unitInfo", "data": {"team": {tid: {idx: {"dig": dig_data}}}}}
+	var packet := {"type": "unitInfo", "data": {"team": {tid: {idx: {"dig": payload}}}}}
 	# 先记日志再 _record，后续同动作回显/广播会被 _record 过滤
 	_br_remember_own_dig(key, f, typ, canc)
 	_br_inject_own = true
@@ -313,10 +363,16 @@ func _br_record_own_dig_from_outgoing(data) -> void:
 			if not (info is Dictionary) or not info.has("dig"):
 				continue
 			var raw = info["dig"]
-			if not (raw is Dictionary) or int(raw.get("type", -1)) < 0:
+			if not (raw is Dictionary):
 				continue
 			var dig_data: Dictionary = raw.duplicate(true)
-			_br_inject_own_dig(key, dig_data)
+			if not dig_data.has("type") and dig_data.has("angle"):
+				dig_data["type"] = 0
+				dig_data["isCancel"] = false
+			if int(dig_data.get("type", -1)) < 0:
+				continue
+			# 客机/非权威发出即自录，没有权威接受回执：标 brUnverified。
+			_br_inject_own_dig(key, dig_data, false)
 
 
 ## 过滤掉“已本地自录”的本人 dig 回显/广播；保留同包里其他字段（ball/Game/别人/其他球员）。
@@ -340,12 +396,13 @@ func _br_filter_duplicate_own_dig(data):
 			if not (info is Dictionary) or not info.has("dig"):
 				continue
 			var key := "%d:%d" % [int(tid), int(idx)]
-			if not _br_local_keys.has(key):
+			if not _br_capture_keys.has(key):
 				continue
 			var dd = info["dig"]
 			if not (dd is Dictionary):
 				continue
-			if _br_log_recent_own_dig(key, now, int(dd.get("type", -1)), bool(dd.get("isCancel", false))):
+			var tv = _br_dig_type_cancel(dd)
+			if _br_log_recent_own_dig(key, now, int(tv[0]), bool(tv[1])):
 				hit = true
 				break
 		if hit:
@@ -363,13 +420,14 @@ func _br_filter_duplicate_own_dig(data):
 				continue
 			for idx in cm.keys():
 				var key2 := "%d:%d" % [cid, int(idx)]
-				if not _br_local_keys.has(key2):
+				if not _br_capture_keys.has(key2):
 					continue
 				var cinfo = cm[idx]
 				if not (cinfo is Dictionary) or not cinfo.has("dig"):
 					continue
 				var cdd = cinfo["dig"]
-				if cdd is Dictionary and _br_log_recent_own_dig(key2, now, int(cdd.get("type", -1)), bool(cdd.get("isCancel", false))):
+				var tv2 = _br_dig_type_cancel(cdd)
+				if cdd is Dictionary and _br_log_recent_own_dig(key2, now, int(tv2[0]), bool(tv2[1])):
 					cinfo.erase("dig")
 					if cinfo.is_empty():
 						cm.erase(idx)

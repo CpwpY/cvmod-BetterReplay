@@ -2,6 +2,14 @@
 
 给《赛博排球》的回放系统加料：自动录制、导入/导出、回放锁定/收藏、只看收藏、保存数量上限、播放倍速、回放技术统计；训练时录下的回放会自动标注“训练录像”。作者：CPY。适配版本：0.70 及以上（0.70.3/0.70.4/0.71 见 0.2.5）。
 
+## 0.5.0 仅适配 0.73.0（2026-12-23）：托管房房主一局无回放的修复
+
+- **用户现象**：0.73 Android 托管房打一局，回放列表/导出没有该局；自动录制本应开启。
+- **根因（源码+0.73 可运行最小探针）**：0.73 托管房的玩家可以是房间 host（`is_room_host=true`），但游戏权威在服务端/agent（`Game.is_authority=false`）。0.4.0 的 `_br_is_game_authority()` 在 `current_room_info` 没有 `authority_id` 时回退成“房主=权威”，又用 `Game.is_room_host` 做收发门控：结果 `_on_receive` 把真正的权威下行当“自己的回包”丢掉，`_on_send` 只把发给权威的本人 team 包当整局（无 ball/Game/比分），保存时被 `_has_playable_content` 判不可播放而丢弃，所以列表/导出什么都没有。**不是自动录制没开，也不是本地化/Glow 导致丢档。**
+- **修复**：权威判断只认 `Game.is_authority`（在线/房间；离线 recording 看 `local_authoritative`），与 0.73 `ReplayRecorder._is_sync_authority()` 同口径；`_on_send/_on_receive` 不再要求 `is_room_host`。普通权威、非权威托管房 host、客机、单机、权威回包去重均保持。仅改 `RecorderPatch.gd` 的权威/分支判断；0.4.0 的 host 补录 dig、brUnverified、raw_actions/raw_results、导出/自动删/清理全保留。
+- **实测**：0.73.0 恢复源码在 Godot4.6 headless 可运行最小探针（`cybervolley0730/tools/replay_hosted_record_probe.gd` + `zz_br_0730_probe.tscn`，D 隔离 APPDATA）：**0.4.0 托管房 host 录下行 0 包 FAIL；0.5.0 1 包 PASS，权威只录发出1/忽略自己回包、单机不重复，全 PASS**。日志 `player_db_work/_0730_verify_old040/probe.out.txt`、`_0730_verify_probe/probe2.out.txt`。启动0.73加载BetterReplay无脚本错误。**未在 Android 真机/0.73 真正联机房间跑完整对局**；探针是真实0.73脚本环境+模拟托管房状态，不冒充实机。
+- **排查/临时办法**：旧0.4.0在这局不会留下可恢复文件（mod没有收到有效整局数据）；只能换0.5.0后在新一局重新录。确认游戏内更新并重开；托管房无需玩家当权威，0.5.0会自动走下行录制。若仍无，查看 `user://replays` 权限/空间及游戏日志是否 `[BetterReplay] 已接管回放清理逻辑`、`[replay] 开始录制`、`[replay] 已保存`或丢弃原因。0.73的 Glow/modulate 清理与AI完美拦网仍属静态风险，非本次无回放根因，未在Android回归。
+
 ## 0.4.0 数据完整性修复（2026-12-23）：主机补录客机 dig / 客机不确定自录标记 / 侧车真实动作流
 
 ### 先说结论：能修的、修不了的、旧文件会怎样

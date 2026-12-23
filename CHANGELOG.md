@@ -1,5 +1,10 @@
 # BetterReplay 更新日志
 
+## 0.5.0 — 2026-12-23（仅适配 0.73.0）
++
++- 修复 0.73 托管房房主无回放：`_br_is_game_authority` 不再用 `is_room_host`/缺失 `authority_id` 回退，严格按 `Game.is_authority`（离线 local_authoritative）；发送/接收分支按同一权威口径，托管房 host 正确录权威下行，不再误录 own team 后丢弃。
++- `RecorderPatch.gd` 单点修复；0.4.0 数据完整性与导出/清理功能继承。0.73 恢复源码跑通最小探针：0.4.0 FAIL(0包)→0.5.0 PASS；Android 真机未测。
++
 ## 0.4.0 — 2026-12-23（数据完整性）
 
 - 主机/房主权威录制：除本人外补录所有 `state=Player` 远端真人被游戏实际接受后的 `on_player_dig`（含 typed 与角度定向 dig）；被拒/锁期无信号不录、不猜窗，AI 不录；权威主机回放可用于完整 dig 主数据。

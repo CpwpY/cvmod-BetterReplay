@@ -1,8 +1,8 @@
 {
     "mod_name": "BetterReplay",
     "display_name": "回放增强",
-    "version": "0.5.0",
+    "version": "0.5.1",
     "author": "CPY",
-    "description": "回放增强：自动录制/导入导出/锁定收藏/倍速统计/上限清理/导出后自动删未锁定/一键清理；0.4.0 数据完整性（主机补录被接受客机 dig、客机自录 brUnverified、侧车真实动作流）。0.5.0 仅适配游戏 0.73：修复 0.73 托管房房主（is_room_host=true 但 is_authority=false，authority 在服务端/agent）被误判为权威，导致只收到/录到非完整方向而整局无可播放回放、保存时被丢弃；权威判断改用游戏 Game.is_authority/离线 local_authoritative，与 0.73 ReplayRecorder 口径一致；保留 0.4.0 全部功能。原 0.72.10 实测；0.73 仅恢复源码最小探针，无 Android 真机。",
+    "description": "回放增强：自动录制/导入导出/锁定收藏/倍速统计/上限清理/导出后自动删未锁定/一键清理；0.4.0 数据完整性（主机补录被接受客机 dig、客机自录 brUnverified、侧车真实动作流）。0.5.1 仅适配游戏 0.73：在 0.5.0 托管房房主录制修复上，回放监控同时识别 0.73 默认 Glow（defend.modulate 2.6，0.5s保持+0.25s淡回；兜底0.85s晚于官方0.75s不提前清，暂停/seek/切速/结束仍走官方清理）；修复 0.73 托管房房主（is_room_host=true 但 is_authority=false，authority 在服务端/agent）被误判为权威，导致只收到/录到非完整方向而整局无可播放回放、保存时被丢弃；权威判断改用游戏 Game.is_authority/离线 local_authoritative，与 0.73 ReplayRecorder 口径一致；保留 0.4.0 全部功能。原 0.72.10 实测；0.73 仅恢复源码最小探针，无 Android 真机。",
     "aux_script": "BetterReplay.gd"
 }

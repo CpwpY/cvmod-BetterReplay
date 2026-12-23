@@ -12,43 +12,41 @@ extends "res://Game/ReplayRecorder.gd"
 func _br_is_game_authority() -> bool:
 	if not is_instance_valid(Game):
 		return false
-	# 在线房间以 is_authority / authority_id 为准；local_authoritative 可能残留（离线/本地模式用过），
-	# 在线时不能拿它判断。
+	# 0.5.0（适配 0.73）：在线/房间一律以游戏自己算好的 Game.is_authority 为准。
+	# 0.73 托管房里玩家可以是房间 host（is_room_host=true）而权威是服务端/agent
+	# （is_authority=false）；current_room_info 未必带 authority_id，不能再按“无该字段
+	# 就认为房主是权威”的回退，也不能按 is_room_host 判断。否则会走错分支：
+	# _on_send 只录到发给权威的本人 team 包、真正的权威下行被 _on_receive 忽略，
+	# 整局无 ball/Game，save 时被判不可播放而丢弃——表现就是“打完了没有回放”。
+	# 离线单机 recording 由 ReplayRecorder._begin_recording 置 local_authoritative=true。
 	if bool(Game.get("is_in_room")) or bool(Game.get("is_online_game_started")):
-		if bool(Game.get("is_authority")):
-			return true
-		var info = Game.get("current_room_info")
-		if info is Dictionary and info.has("authority_id"):
-			return int(info["authority_id"]) == int(Game.peer_id)
-		# 没有 authority_id 字段的旧协议（普通 Steam/LAN 房主）：房间 host 就是权威
-		return bool(Game.get("is_room_host"))
-	if bool(Game.get("is_authority")):
-		return true
-	return is_instance_valid(ServerProcessor) and bool(ServerProcessor.get("local_authoritative"))
+		return bool(Game.get("is_authority"))
+	return bool(Game.get("is_authority")) or (is_instance_valid(ServerProcessor) and bool(ServerProcessor.get("local_authoritative")))
 
 
 ## 只有本机是游戏权威时，_on_send 录到的广播才包含 ball/Game/全部 team；
-## 非权威房主/客户端发给权威的包只有自己的 team，不能作为整包回放源（改由 _on_receive 录权威下发）。
+## 非权威方（包括托管房的房间 host）发给权威的包只有自己的 team，不能作为整包回放源
+## （改由 _on_receive 录权威下发）。权威不再要求 is_room_host=true（0.73 agent 权威可非房主）。
 ## 但非权威客户端发出的 to_host 包里带有「本人 dig」（0.70.6/0.72.x 的 guest 流程）：
 ## 不录整包，只提取本人 dig 合成标准 unitInfo 包自录（修复 guest 录制者无 dig）。
 func _on_send(_type: String, data: Variant) -> void:
 	if not is_instance_valid(Game):
 		return
-	if Game.is_room_host and _br_is_game_authority():
+	if _br_is_game_authority():
 		_br_bind_local_players()
 		_record(data)
 		return
 	_br_record_own_dig_from_outgoing(data)
 
 
-## 非权威房主（服务器托管房）会和普通 guest 一样收到权威下发的完整 unitInfo；
+## 非权威方（0.73 托管房的房间 host 也一样）收到权威下发的完整 unitInfo；
 ## 记录它。权威房主自己发出的广播已由 _on_send 记录，忽略回包避免重复。
 func _on_receive(data: Variant) -> void:
 	if not (data is Dictionary):
 		return
 	if str(data.get("type", "")) != "unitInfo":
 		return
-	if is_instance_valid(Game) and Game.is_room_host and _br_is_game_authority():
+	if is_instance_valid(Game) and _br_is_game_authority():
 		return
 	_record(data)
 

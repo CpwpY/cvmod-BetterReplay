@@ -30,6 +30,9 @@ const GAP_TRIM_THRESHOLD := 90
 const GAP_TRIM_MAX := 24
 ## 0.72.10 Player._show_perfect_outline 的 Tween 正常 0.5s 清除；这里只做回放侧兜底。
 const REPLAY_OUTLINE_FALLBACK_SEC := 0.7
+## 0.73 Glow：官方 _show_perfect_outline 用 defend.modulate=2.6 保持0.5s再0.25s淡回白，
+## 不再置 perfect_outline=true。兜底必须晚于0.75s总时长（留一帧余量），不能沿用0.7s提前清。
+const REPLAY_GLOW_FALLBACK_SEC := 0.85
 const FAV_FILTER_EMPTY := "★ 还没有收藏的回放"
 const RECORDER_STATE_KEYS := [
 	"dir_path", "enabled", "is_recording", "recorded_count",
@@ -218,8 +221,14 @@ func _monitor_replay_runtime_fx(delta: float) -> void:
 		var defend_node = player.get("defend")
 		if defend_node == null or not is_instance_valid(defend_node):
 			continue
-		if not bool(defend_node.get("perfect_outline")):
+		var has_outline := bool(defend_node.get("perfect_outline"))
+		var glow_active := false
+		if defend_node is CanvasItem:
+			glow_active = (defend_node as CanvasItem).modulate != Color.WHITE
+		# 0.72.10 旧描边看 flag；0.73 默认 Glow 看 defend.modulate（官方清理会复位白）。
+		if not has_outline and not glow_active:
 			continue
+		var fallback_sec := REPLAY_GLOW_FALLBACK_SEC if glow_active and not has_outline else REPLAY_OUTLINE_FALLBACK_SEC
 		var key := player.get_instance_id()
 		var tween = player.get("_perfect_outline_tween")
 		var token: int = 0
@@ -230,10 +239,10 @@ func _monitor_replay_runtime_fx(delta: float) -> void:
 			var rec: Dictionary = _replay_outline_watch[key]
 			if int(rec.get("tween", -1)) == token:
 				elapsed = float(rec.get("elapsed", 0.0)) + delta
-		if elapsed >= REPLAY_OUTLINE_FALLBACK_SEC:
+		if elapsed >= fallback_sec:
 			player.call("_clear_perfect_outline")
 			continue
-		next_watch[key] = {"tween": token, "elapsed": elapsed}
+		next_watch[key] = {"tween": token, "elapsed": elapsed, "glow": glow_active}
 	_replay_outline_watch = next_watch
 
 

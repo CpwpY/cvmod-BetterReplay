@@ -1,5 +1,13 @@
 # BetterReplay 更新日志
 
+## 0.5.2 — 2026-12-31（适配 0.73.2）
+
+- `SkillMonitor.gd`：弹反标签不再写死 2000。0.73.2 有原生 `is_parry_ball` 时读取 `PARRY_MIN_BALL_SPEED`（当前 2000）并检查 `team.is_in_no_parry_zone(player)`；0.73.1/旧版回退旧 1500 门槛。事件新增 `parry_rule`、`parry_zone_forbidden` 诊断字段；禁区内的来球不再被误标为 `parry_input=1`。
+- `RecorderPatch.gd`：回放 meta 新增 `match_settings`（录制时 `Game.match_settings.to_dict()`，含 0.73.2 `no_parry_zone_percent`），在 `_build_meta`、`save`、`_save` 三处捕获；保留原始 `backRowJumpZone` 同步字段。
+- `BetterReplay.gd`：回放开始恢复 meta 中录制时的对局设置（先 reset 再按当前版本支持的键 replace；应用地图但保持 ReplayPlayer 冻结的目标分 99999），结束/退出还原大厅设置并刷新 `match_settings_changed`。旧回放无 `match_settings` 时 0.73.2 的 `no_parry_zone_percent` 默认 0、其余保持大厅；跨版本缺新键不会整包失败。
+- `BetterReplay.gd`：按包建立 `backRowJumpZone` 时间线，在回放开始/进度/seek 后同步回球员，补偿 0.73.2 `ReplayPlayer._merge_into()` 白名单未含该字段导致 seek 后跳区值丢失；旧回放该字段默认 -1。
+- 0.73.2/0.73.1 隔离源码实测：0.73.2 68 PASS/0 FAIL（0.5.1 基线 14 FAIL），0.73.1 34 PASS/0 FAIL（0.5.1 基线 6 FAIL）；验证 no_parry=50 与 no_parry=0 录制→回放、旧回放缺字段、跨版本缺 no_parry、seek 1→0→-1、结束还原大厅。未做 Android 真机与 Steam 在线整局。
+
 ## 0.5.1 — 2026-12-23（仅 0.73.0）
 +
 +- 0.73 Glow 回放特效兜底：识别 `defend.modulate != WHITE`，`REPLAY_GLOW_FALLBACK_SEC=0.85` 晚于官方0.5+0.25=0.75s；正常淡出不误切，被冻结的 Tween 在0.85s后由 `_clear_perfect_outline` 清；保留旧 `perfect_outline` flag（关闭Glow）路径。暂停/seek/切速/暂停退出/自然结束清理保留。

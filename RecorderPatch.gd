@@ -454,6 +454,45 @@ const BR_CONFIG_PATH := "user://BetterReplay.json"
 const TRAIN_FILE_PREFIX := "replay_train_"
 
 
+## 回放保真（0.5.2 / 游戏 0.73.2）：meta 里额外写入录制时的对局设置。
+## 0.73.2 新增 no_parry_zone_percent（禁区内不可弹反）；游戏自带回放 meta 不存
+## match_settings，回放时若沿用当前大厅设置会把禁区/界线/球网等恢复错。
+func _br_match_settings_snapshot() -> Dictionary:
+	if not is_instance_valid(Game):
+		return {}
+	var ms = Game.get("match_settings")
+	if ms == null:
+		return {}
+	if ms.has_method("to_dict"):
+		var d = ms.call("to_dict")
+		if d is Dictionary:
+			return (d as Dictionary).duplicate(true)
+	elif ms is Dictionary:
+		return (ms as Dictionary).duplicate(true)
+	return {}
+
+
+func _build_meta() -> Dictionary:
+	var meta: Dictionary = super._build_meta()
+	var settings := _br_match_settings_snapshot()
+	if not settings.is_empty():
+		meta["match_settings"] = settings
+	return meta
+
+
+func _br_capture_match_settings() -> void:
+	if not (_meta is Dictionary) or (_meta as Dictionary).is_empty():
+		return
+	var settings := _br_match_settings_snapshot()
+	if not settings.is_empty():
+		(_meta as Dictionary)["match_settings"] = settings
+
+
+func _save(file_name: String, allow_empty: bool) -> void:
+	_br_capture_match_settings()
+	super._save(file_name, allow_empty)
+
+
 func _is_training_session() -> bool:
 	var lm = get_node_or_null("/root/LevelManager")
 	return lm != null and str(lm.get("state")) == "Train"
@@ -464,6 +503,7 @@ func _is_training_session() -> bool:
 func save(file_name: String = "") -> void:
 	if not _br_inject_own:
 		_br_own_dig_log.clear()
+	_br_capture_match_settings()
 	if file_name.is_empty() and _is_training_session():
 		var stamp: String = Time.get_datetime_string_from_system()
 		var clean: String = stamp.replace(":", "").replace("-", "").replace("T", "_")

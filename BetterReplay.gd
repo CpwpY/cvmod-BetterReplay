@@ -89,6 +89,10 @@ var _name_timeline: Dictionary = {}
 var _last_replay_played := -1
 var _last_replay_dragging := false
 var _replay_outline_watch: Dictionary = {}
+## 0.5.2：回放开始前保存当前对局设置，回放结束后还原；录制时的设置记在 meta.match_settings。
+var _pre_replay_match_settings: Dictionary = {}
+## 0.73.2 新增的每名球员后排跳区标记（backRowJumpZone）时间线，用于 seek 后恢复。
+var _back_row_zone_timeline: Dictionary = {}
 
 
 # ============================ 生命周期 ============================
@@ -119,6 +123,8 @@ func reset() -> void:
 	_free_skill_monitor()
 	_restore_recorder()
 	_favorites_only = false
+	_restore_pre_replay_match_settings()
+	_back_row_zone_timeline.clear()
 
 
 func uninstall(_mod_root: String) -> void:
@@ -503,6 +509,9 @@ func _on_replay_started(_path: String) -> void:
 	_playback_accum = 0.0
 	_compress_replay_gaps()
 	_build_name_timeline()
+	_apply_recorded_match_settings()
+	_build_back_row_jump_zone_timeline()
+	_sync_back_row_jump_zones(0)
 	_force_unstick_replay()
 	_clear_replay_perfect_outlines()
 	_last_replay_played = int(ReplayPlayer.get("played_count")) if is_instance_valid(ReplayPlayer) else -1
@@ -560,6 +569,8 @@ func _compress_replay_gaps() -> int:
 func _on_replay_finished(_path: String) -> void:
 	_playback_accum = 0.0
 	_name_timeline.clear()
+	_back_row_zone_timeline.clear()
+	_restore_pre_replay_match_settings()
 	_clear_replay_perfect_outlines()
 	_last_replay_played = -1
 	_last_replay_dragging = false
@@ -567,8 +578,205 @@ func _on_replay_finished(_path: String) -> void:
 	call_deferred("_free_replay_player_buffers")
 
 
-func _on_replay_progress(_played: int, _total: int) -> void:
-	pass
+func _on_replay_progress(played: int, _total: int) -> void:
+	_sync_back_row_jump_zones(played)
+
+
+## 0.5.2：录制时 meta 带了 match_settings（RecorderPatch._build_meta/save 写入）。
+## 0.73.2 新增 no_parry_zone_percent；不恢复它（以及其他场地/发球线设置）的话，
+## 回放会用当前大厅的设置，禁区内是否能弹反、后排界线都会和录制时不一致。
+## 旧回放没有该 meta 字段时保持原行为；有但缺少 no_parry 的旧版本回放先 reset
+## 再 replace，保证 0.73.2 上旧回放 no_parry 回到默认 0（不误套当前大厅禁区）。
+func _apply_recorded_match_settings() -> void:
+	if not is_instance_valid(Game) or not is_instance_valid(ReplayPlayer):
+		return
+	var ms = Game.get("match_settings")
+	if ms == null or not ms.has_method("to_dict") or not ms.has_method("replace"):
+		return
+	var meta = ReplayPlayer.get("_meta")
+	if not (meta is Dictionary):
+		return
+	var recorded = (meta as Dictionary).get("match_settings", null)
+	if (recorded is Dictionary) and not (recorded as Dictionary).is_empty():
+		var supported_recorded := _filter_supported_match_settings(ms, recorded as Dictionary)
+		if supported_recorded.is_empty():
+			return
+		if _pre_replay_match_settings.is_empty():
+			var current = ms.call("to_dict")
+			if current is Dictionary:
+				_pre_replay_match_settings = (current as Dictionary).duplicate(true)
+		if ms.has_method("reset"):
+			ms.call("reset")
+		ms.call("replace", supported_recorded)
+		_apply_match_settings_to_map_keep_replay_target()
+		if Game.has_signal("match_settings_changed"):
+			Game.emit_signal("match_settings_changed", ms.call("to_dict"))
+		print(TAG, " 回放应用录制时对局设置：", ms.call("to_dict"))
+		return
+	# 旧回放 / 未带 match_settings 的回放：0.73.2 新字段 no_parry_zone_percent
+	# 在录制时并不存在，按默认 0 播放；其他设置（旧版同样没存）保持当前值。
+	if not ms.has_method("reset"):
+		return
+	var current_now = ms.call("to_dict")
+	if not (current_now is Dictionary):
+		return
+	var filtered_current := _filter_supported_match_settings(ms, current_now as Dictionary)
+	if not filtered_current.has("no_parry_zone_percent"):
+		return
+	if int(filtered_current["no_parry_zone_percent"]) == 0:
+		return
+	if _pre_replay_match_settings.is_empty():
+		_pre_replay_match_settings = (current_now as Dictionary).duplicate(true)
+	var patched := (current_now as Dictionary).duplicate(true)
+	patched["no_parry_zone_percent"] = 0
+	ms.call("replace", patched)
+	_apply_match_settings_to_map_keep_replay_target()
+	if Game.has_signal("match_settings_changed"):
+		Game.emit_signal("match_settings_changed", ms.call("to_dict"))
+
+
+func _restore_pre_replay_match_settings() -> void:
+	if _pre_replay_match_settings.is_empty():
+		return
+	var saved := _pre_replay_match_settings
+	_pre_replay_match_settings = {}
+	if not is_instance_valid(Game):
+		return
+	var ms = Game.get("match_settings")
+	if ms == null or not ms.has_method("to_dict") or not ms.has_method("replace"):
+		return
+	if ms.has_method("reset"):
+		ms.call("reset")
+	ms.call("replace", _filter_supported_match_settings(ms, saved))
+	_apply_match_settings_to_map_keep_replay_target()
+	if Game.has_signal("match_settings_changed"):
+		Game.emit_signal("match_settings_changed", ms.call("to_dict"))
+
+
+## 跨版本回放保护：只把当前游戏 MatchSettingsData.DEFAULTS 认识的键交给
+## replace()，否则旧版 replace() 遇到未知键（例如 0.73.2 的 no_parry_zone_percent
+## 在 0.73.1 上）会整包拒绝，反而把所有设置丢掉。
+func _filter_supported_match_settings(ms, values: Dictionary) -> Dictionary:
+	if ms == null or not (values is Dictionary) or values.is_empty():
+		return {}
+	var defaults = null
+	var scr = ms.get_script()
+	if scr != null and scr.has_method("get_script_constant_map"):
+		var consts = scr.call("get_script_constant_map")
+		if consts is Dictionary and consts.has("DEFAULTS"):
+			defaults = consts["DEFAULTS"]
+	if not (defaults is Dictionary) or (defaults as Dictionary).is_empty():
+		return (values as Dictionary).duplicate(true)
+	var out: Dictionary = {}
+	for key in values:
+		if (defaults as Dictionary).has(key):
+			out[key] = values[key]
+	return out
+
+
+## ReplayPlayer._freeze_field() 会把 singal_target_score / total_target_score 设成
+## 99999 防止回放触发下一局；这里应用场地/球网/界线等设置后要把这两个值放回去。
+func _apply_match_settings_to_map_keep_replay_target() -> void:
+	if not is_instance_valid(Game) or not Game.has_method("apply_match_settings_to_map"):
+		return
+	var map = Game.get("map")
+	if map == null or not is_instance_valid(map):
+		return
+	var keep_targets := false
+	var saved_single := 0
+	var saved_total := 0
+	if is_instance_valid(ReplayPlayer) and (ReplayPlayer.is_playing or ReplayPlayer.ended):
+		keep_targets = true
+		if map.get("singal_target_score") != null:
+			saved_single = int(map.get("singal_target_score"))
+		if map.get("total_target_score") != null:
+			saved_total = int(map.get("total_target_score"))
+	Game.call("apply_match_settings_to_map")
+	if keep_targets:
+		map.set("singal_target_score", saved_single)
+		map.set("total_target_score", saved_total)
+
+
+## 0.73.2 的 ReplayPlayer._merge_into() 状态白名单还没有 backRowJumpZone：
+## 直接 seek 时合并状态会缺这个字段，球员会保留 seek 之前的旧值。这里按包建立
+## 每槽位的变化时间线，在播放/拖动进度后同步回真实值；旧回放没有该字段时保持 -1。
+func _build_back_row_jump_zone_timeline() -> void:
+	_back_row_zone_timeline.clear()
+	if not is_instance_valid(ReplayPlayer):
+		return
+	var packets = ReplayPlayer.get("_packets")
+	if not (packets is Array):
+		return
+	for i in range((packets as Array).size()):
+		var pk = (packets as Array)[i]
+		if not (pk is Dictionary):
+			continue
+		var d = (pk as Dictionary).get("d", {})
+		if not (d is Dictionary):
+			continue
+		var data = (d as Dictionary).get("data", {})
+		if not (data is Dictionary):
+			continue
+		var team_data = (data as Dictionary).get("team", {})
+		if not (team_data is Dictionary):
+			continue
+		for team_key in team_data:
+			var members = team_data[team_key]
+			if not (members is Dictionary):
+				continue
+			for player_key in members:
+				var info = members[player_key]
+				if not (info is Dictionary) or not (info as Dictionary).has("backRowJumpZone"):
+					continue
+				var key := "%d:%d" % [int(team_key), int(player_key)]
+				var val: int = clampi(int((info as Dictionary)["backRowJumpZone"]), -1, 1)
+				var entries = _back_row_zone_timeline.get(key, null)
+				if entries == null:
+					entries = []
+					_back_row_zone_timeline[key] = entries
+				if (entries as Array).is_empty() or int((entries as Array)[(entries as Array).size() - 1][1]) != val:
+					(entries as Array).append([i, val])
+
+
+func _back_row_zone_value_at(key: String, cursor: int) -> int:
+	var entries = _back_row_zone_timeline.get(key, null)
+	if not (entries is Array) or (entries as Array).is_empty():
+		return -1
+	var arr: Array = entries
+	var lo := 0
+	var hi := arr.size() - 1
+	var best := -1
+	while lo <= hi:
+		var mid := (lo + hi) >> 1
+		var entry = arr[mid]
+		if int(entry[0]) < cursor:
+			best = mid
+			lo = mid + 1
+		else:
+			hi = mid - 1
+	if best < 0:
+		return -1
+	return int(arr[best][1])
+
+
+func _sync_back_row_jump_zones(cursor: int) -> void:
+	if _back_row_zone_timeline.is_empty() or not is_instance_valid(Game):
+		return
+	var teams = Game.get("teams")
+	if not (teams is Dictionary):
+		return
+	for team_id in teams:
+		var team = teams[team_id]
+		if team == null or not is_instance_valid(team):
+			continue
+		var players = team.get("players")
+		if not (players is Array):
+			continue
+		for p in players:
+			if p == null or not is_instance_valid(p) or not p.has_method("apply_back_row_jump_front_zone"):
+				continue
+			var key := "%d:%d" % [int(team_id), int(p.index)]
+			p.call("apply_back_row_jump_front_zone", _back_row_zone_value_at(key, cursor))
 
 
 ## 回放里的名字按 team[team_id][index]["name"/"seat"] 逐段记录。

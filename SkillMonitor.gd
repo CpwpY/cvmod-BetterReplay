@@ -474,11 +474,21 @@ func _on_player_atk(type, is_custom, angle, length, p) -> void:
 	var prev := _prev_ball
 	var parry := false
 	var in_speed := 0.0
+	var parry_rule := "legacy_1500"
+	var parry_zone_forbidden := false
 	if not prev.is_empty():
 		in_speed = float(prev.get("spd", 0.0))
 		var sht = prev.get("sht", [])
-		if sht is Array and sht.size() >= 2 and int(sht[0]) != int(p.team.id) and in_speed > 2000.0:
-			parry = true
+		if sht is Array and sht.size() >= 2 and int(sht[0]) != int(p.team.id):
+			# 0.73.2：原生 is_parry_ball() 把弹反门槛从旧的 1500 提到 2000，
+			# 且新增了“禁区（no_parry_zone_percent）内不可弹反”。这里读取
+			# 原生常量/队伍禁区判定，而不是写死 2000，避免 0.73.1 和禁区误标。
+			var rule := _parry_rule_for(p)
+			var threshold: float = float(rule.get("threshold", 1500.0))
+			parry_rule = "native" if bool(rule.get("native", false)) else "legacy_1500"
+			parry_zone_forbidden = _parry_zone_forbidden(p)
+			if in_speed > threshold and not parry_zone_forbidden:
+				parry = true
 	var last_dash := int(_last_dash_frame.get(p, -9999))
 	var press_dash := frame - last_dash <= 4
 	var bsnap := _ball_snapshot()
@@ -549,6 +559,8 @@ func _on_player_atk(type, is_custom, angle, length, p) -> void:
 		"angle": [_r(angle.x), _r(angle.y)],
 		"length": _r(length),
 		"parry_input": 1 if parry else 0,
+		"parry_rule": parry_rule,
+		"parry_zone_forbidden": 1 if parry_zone_forbidden else 0,
 		"in_speed": _r(in_speed),
 		"hit_before": int(prev.get("hit", 0)) if not prev.is_empty() else 0,
 		"service_hit": service_hit,
@@ -593,6 +605,28 @@ func _on_player_atk(type, is_custom, angle, length, p) -> void:
 	}
 	_log("atk", p, extra, true)
 	_pending_after.append(_events[_events.size() - 1])
+
+
+func _parry_rule_for(p) -> Dictionary:
+	var has_native: bool = p != null and p.has_method("is_parry_ball")
+	var threshold := 1500.0
+	if has_native:
+		threshold = 2000.0
+		var scr = p.get_script()
+		if scr != null and scr.has_method("get_script_constant_map"):
+			var consts = scr.call("get_script_constant_map")
+			if consts is Dictionary and consts.has("PARRY_MIN_BALL_SPEED"):
+				threshold = float(consts["PARRY_MIN_BALL_SPEED"])
+	return {"native": has_native, "threshold": threshold}
+
+
+func _parry_zone_forbidden(p) -> bool:
+	if p == null:
+		return false
+	var team = p.get("team")
+	if team != null and team.has_method("is_in_no_parry_zone"):
+		return bool(team.call("is_in_no_parry_zone", p))
+	return false
 
 
 func _on_player_dig(type, is_cancel, angle, length, p) -> void:
